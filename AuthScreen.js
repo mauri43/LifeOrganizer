@@ -5,7 +5,6 @@ import {
   TextInput,
   TouchableOpacity,
   StyleSheet,
-  SafeAreaView,
   KeyboardAvoidingView,
   Platform,
   Alert,
@@ -13,9 +12,9 @@ import {
   Dimensions,
   StatusBar,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail } from 'firebase/auth';
-import { auth, db } from './firebase';
-import { doc, setDoc, collection, query, where, getDocs } from 'firebase/firestore';
+import { auth } from './firebase';
 import { getThemeColors } from './theme';
 
 const { width } = Dimensions.get('window');
@@ -57,22 +56,6 @@ export default function AuthScreen({ onAuthSuccess, theme = 'light' }) {
     ]).start();
   }, []);
 
-  const getEmailFromUsername = async (username) => {
-    try {
-      const usersRef = collection(db, 'users');
-      const q = query(usersRef, where('username', '==', username));
-      const querySnapshot = await getDocs(q);
-
-      if (!querySnapshot.empty) {
-        return querySnapshot.docs[0].data().email;
-      }
-      return null;
-    } catch (error) {
-      console.error('Error fetching email from username:', error);
-      return null;
-    }
-  };
-
   const handleAuth = async () => {
     if (!email.trim() || !password.trim()) {
       Alert.alert('Missing Information', 'Please fill in all fields to continue.');
@@ -81,20 +64,10 @@ export default function AuthScreen({ onAuthSuccess, theme = 'light' }) {
 
     setLoading(true);
     try {
-      let loginEmail = email.trim();
-
-      if (isLogin && !email.includes('@')) {
-        const fetchedEmail = await getEmailFromUsername(email.trim());
-        if (!fetchedEmail) {
-          Alert.alert('Not Found', 'We couldn\'t find that username.');
-          setLoading(false);
-          return;
-        }
-        loginEmail = fetchedEmail;
-      }
+      const loginEmail = email.trim();
 
       if (!isLogin) {
-        const userCredential = await createUserWithEmailAndPassword(auth, loginEmail, password);
+        await createUserWithEmailAndPassword(auth, loginEmail, password);
         onAuthSuccess();
       } else {
         await signInWithEmailAndPassword(auth, loginEmail, password);
@@ -107,7 +80,7 @@ export default function AuthScreen({ onAuthSuccess, theme = 'light' }) {
         errorMessage = 'This email is already registered.';
       } else if (error.code === 'auth/invalid-email') {
         errorMessage = 'Please enter a valid email address.';
-      } else if (error.code === 'auth/user-not-found' || error.code === 'auth/wrong-password') {
+      } else if (error.code === 'auth/invalid-credential' || error.code === 'auth/user-not-found' || error.code === 'auth/wrong-password') {
         errorMessage = 'Invalid email or password.';
       } else if (error.code === 'auth/weak-password') {
         errorMessage = 'Password should be at least 6 characters.';
@@ -125,7 +98,7 @@ export default function AuthScreen({ onAuthSuccess, theme = 'light' }) {
     }
 
     try {
-      await sendPasswordResetEmail(auth, email);
+      await sendPasswordResetEmail(auth, email.trim());
       Alert.alert(
         'Check Your Inbox',
         'We\'ve sent you a password reset link.',
@@ -310,18 +283,18 @@ export default function AuthScreen({ onAuthSuccess, theme = 'light' }) {
           <View style={styles.form}>
             <View style={styles.inputWrapper}>
               <Text style={dynamicStyles.inputLabel}>
-                {!isLogin ? 'Email' : 'Email or Username'}
+                Email
               </Text>
               <TextInput
                 style={[
                   dynamicStyles.input,
                   focusedField === 'email' && dynamicStyles.inputFocused,
                 ]}
-                placeholder={!isLogin ? 'your@email.com' : 'Enter email or username'}
+                placeholder="your@email.com"
                 placeholderTextColor={colors.placeholder}
                 value={email}
                 onChangeText={setEmail}
-                keyboardType={!isLogin ? 'email-address' : 'default'}
+                keyboardType="email-address"
                 autoCapitalize="none"
                 onFocus={() => setFocusedField('email')}
                 onBlur={() => setFocusedField(null)}

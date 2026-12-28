@@ -1,10 +1,15 @@
 import WidgetKit
 import SwiftUI
 
-extension Date {
-    func ISO8601Format() -> String {
-        let formatter = ISO8601DateFormatter()
-        return formatter.string(from: self)
+extension View {
+    // iOS 17+ requires widgets to declare their background
+    @ViewBuilder
+    func widgetBackground() -> some View {
+        if #available(iOS 17.0, *) {
+            containerBackground(.background, for: .widget)
+        } else {
+            background(Color(.systemBackground))
+        }
     }
 }
 
@@ -423,6 +428,7 @@ struct LifeOrganizerWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: Provider()) { entry in
             LifeOrganizerWidgetEntryView(entry: entry)
+                .widgetBackground()
         }
         .configurationDisplayName("Life Organizer")
         .description("View your today's tasks, activities, and weather at a glance.")

@@ -13,6 +13,12 @@ import {
   FIREBASE_MEASUREMENT_ID,
 } from '@env';
 
+if (!FIREBASE_API_KEY || !FIREBASE_PROJECT_ID || !FIREBASE_APP_ID) {
+  throw new Error(
+    'Firebase config is missing. Copy .env.example to .env, or set the same variables in EAS for cloud builds.'
+  );
+}
+
 const firebaseConfig = {
   apiKey: FIREBASE_API_KEY,
   authDomain: FIREBASE_AUTH_DOMAIN,

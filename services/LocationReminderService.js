@@ -3,10 +3,12 @@ import * as Notifications from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Linking, Platform } from 'react-native';
+import { formatLocalDate } from '../dateUtils';
 
 const LOCATION_TASK_NAME = 'location-reminder-background-task';
 const GEOFENCE_STORAGE_KEY = '@location_reminders_geofences';
 const SETTINGS_STORAGE_KEY = '@location_reminders_settings';
+const INSIDE_KEY = '@location_reminders_inside';
 const TRIGGERED_TODAY_KEY = '@location_reminders_triggered_today';
 
 // Default settings
@@ -276,6 +278,10 @@ class LocationReminderService {
       triggeredToday = await this.getTriggeredToday();
     }
 
+    // Notify on arrival only, not on every location update while staying nearby
+    const wasInside = await this.getInside();
+    const nowInside = [];
+
     for (const geofence of this.geofences) {
       const distance = calculateDistance(
         latitude,
@@ -288,6 +294,10 @@ class LocationReminderService {
       if (distance <= geofence.radius) {
         // Check if already triggered today (for once_daily mode)
         const geofenceKey = `${geofence.type}_${geofence.id}`;
+        nowInside.push(geofenceKey);
+        if (wasInside.includes(geofenceKey)) {
+          continue;
+        }
         if (this.settings.remindFrequency === 'once_daily' && triggeredToday.includes(geofenceKey)) {
           continue;
         }
@@ -301,12 +311,23 @@ class LocationReminderService {
         }
       }
     }
+
+    await AsyncStorage.setItem(INSIDE_KEY, JSON.stringify(nowInside));
+  }
+
+  // Get geofences the user was inside at the last location update
+  async getInside() {
+    try {
+      return JSON.parse(await AsyncStorage.getItem(INSIDE_KEY)) || [];
+    } catch (error) {
+      return [];
+    }
   }
 
   // Get items triggered today
   async getTriggeredToday() {
     try {
-      const today = new Date().toISOString().split('T')[0]; // UTC date: YYYY-MM-DD
+      const today = formatLocalDate(new Date());
       const data = await AsyncStorage.getItem(TRIGGERED_TODAY_KEY);
       if (data) {
         const parsed = JSON.parse(data);
@@ -323,7 +344,7 @@ class LocationReminderService {
   // Record an item as triggered today
   async recordTriggeredToday(geofenceKey) {
     try {
-      const today = new Date().toISOString().split('T')[0]; // UTC date: YYYY-MM-DD
+      const today = formatLocalDate(new Date());
       let triggeredToday = await this.getTriggeredToday();
       if (!triggeredToday.includes(geofenceKey)) {
         triggeredToday.push(geofenceKey);

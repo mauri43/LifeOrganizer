@@ -93,7 +93,7 @@ class ShareViewController: UIViewController {
                 // Handle URLs
                 if attachment.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                     attachment.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { [weak self] (data, error) in
-                        if let error = error {
+                        if error != nil {
                             self?.showError("Failed to load shared content")
                             return
                         }
@@ -111,11 +111,11 @@ class ShareViewController: UIViewController {
                 // Handle plain text (might contain URL)
                 if attachment.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
                     attachment.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { [weak self] (data, error) in
-                        if let error = error {
+                        if error != nil {
                             self?.showError("Failed to load shared content")
                             return
                         }
-                        if let text = data as? String, let url = URL(string: text), url.scheme == "https" || url.scheme == "http" {
+                        if let text = data as? String, let url = ShareViewController.firstLink(in: text) {
                             self?.processURL(url)
                         } else {
                             self?.showError("No valid URL found in text")
@@ -129,16 +129,23 @@ class ShareViewController: UIViewController {
         showError("No URL found")
     }
 
+    // Apps often share a caption with the link inside it
+    private static func firstLink(in text: String) -> URL? {
+        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        let range = NSRange(text.startIndex..., in: text)
+        return detector?.firstMatch(in: text, options: [], range: range)?.url
+    }
+
+    private static func isSupported(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return ["instagram.com", "instagr.am", "tiktok.com"].contains { host == $0 || host.hasSuffix(".\($0)") }
+    }
+
     private func processURL(_ url: URL) {
         let urlString = url.absoluteString
 
-        // Validate Instagram URL (optional but recommended)
-        let isInstagramURL = urlString.contains("instagram.com") || urlString.contains("instagr.am")
-
-        if !isInstagramURL {
-            DispatchQueue.main.async {
-                self.showError("Only Instagram links are supported")
-            }
+        guard ShareViewController.isSupported(url) else {
+            showError("Only Instagram and TikTok links are supported")
             return
         }
 

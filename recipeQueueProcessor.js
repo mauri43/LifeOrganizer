@@ -1,9 +1,7 @@
-import { Platform, NativeModules } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import { httpsCallable } from 'firebase/functions';
 import { collection, addDoc } from 'firebase/firestore';
-
-const { RecipeQueueManager } = NativeModules;
+import AppGroup from './modules/app-group';
 
 /**
  * Normalize ingredients array to consistent format
@@ -74,7 +72,8 @@ const sendNotification = async (title, body) => {
 };
 
 /**
- * Process a single URL from the queue
+ * Process a single URL from the queue.
+ * Returns false when it failed for a temporary reason and should be retried.
  */
 const processQueueItem = async (url, functions, db, householdId) => {
   try {
@@ -90,7 +89,7 @@ const processQueueItem = async (url, functions, db, householdId) => {
         'Failed to fetch recipe',
         'Could not extract recipe from this link. Try adding it manually.'
       );
-      return false;
+      return true;
     }
 
     // Normalize the recipe data
@@ -127,14 +126,12 @@ const processQueueItem = async (url, functions, db, householdId) => {
   } catch (error) {
     console.error('Error processing recipe URL:', error);
 
-    let message = 'Failed to extract recipe. Try adding it manually.';
-    if (error.code === 'functions/deadline-exceeded') {
-      message = 'Request timed out. Please try again.';
-    } else if (error.code === 'functions/not-found') {
-      message = 'Recipe extractor not available.';
+    if (error.code === 'functions/invalid-argument') {
+      await sendNotification('Failed to fetch recipe', 'This link is not supported.');
+      return true;
     }
 
-    await sendNotification('Failed to fetch recipe', message);
+    await sendNotification('Failed to fetch recipe', 'We will try again next time you open the app.');
     return false;
   }
 };
@@ -144,14 +141,8 @@ const processQueueItem = async (url, functions, db, householdId) => {
  * Call this when the app opens and user is authenticated
  */
 export const processRecipeQueue = async (functions, db, householdId) => {
-  // Only run on iOS
-  if (Platform.OS !== 'ios') {
-    return;
-  }
-
-  // Check if native module is available
-  if (!RecipeQueueManager) {
-    console.log('RecipeQueueManager native module not available');
+  // The share extension is iOS-only
+  if (!AppGroup) {
     return;
   }
 
@@ -163,7 +154,7 @@ export const processRecipeQueue = async (functions, db, householdId) => {
 
   try {
     // Get queued URLs
-    const urls = await RecipeQueueManager.getQueuedUrls();
+    const urls = await AppGroup.getQueuedUrls();
 
     if (!urls || urls.length === 0) {
       return;
@@ -173,11 +164,14 @@ export const processRecipeQueue = async (functions, db, householdId) => {
 
     // Process each URL
     for (const url of urls) {
-      await processQueueItem(url, functions, db, householdId);
+      const finished = await processQueueItem(url, functions, db, householdId);
+      if (!finished) {
+        // The service is unreachable, so keep the rest of the queue for next time
+        break;
+      }
 
-      // Remove from queue after processing (success or failure)
       try {
-        await RecipeQueueManager.removeUrl(url);
+        await AppGroup.removeUrl(url);
       } catch (removeError) {
         console.error('Failed to remove URL from queue:', removeError);
       }
@@ -198,12 +192,12 @@ export const processRecipeQueue = async (functions, db, householdId) => {
  * Get the current queue count (for badge display)
  */
 export const getQueueCount = async () => {
-  if (Platform.OS !== 'ios' || !RecipeQueueManager) {
+  if (!AppGroup) {
     return 0;
   }
 
   try {
-    const urls = await RecipeQueueManager.getQueuedUrls();
+    const urls = await AppGroup.getQueuedUrls();
     return urls?.length || 0;
   } catch (error) {
     console.error('Error getting queue count:', error);
@@ -215,12 +209,12 @@ export const getQueueCount = async () => {
  * Clear the entire queue
  */
 export const clearRecipeQueue = async () => {
-  if (Platform.OS !== 'ios' || !RecipeQueueManager) {
+  if (!AppGroup) {
     return;
   }
 
   try {
-    await RecipeQueueManager.clearQueue();
+    await AppGroup.clearQueue();
   } catch (error) {
     console.error('Error clearing queue:', error);
   }

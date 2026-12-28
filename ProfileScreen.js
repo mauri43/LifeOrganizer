@@ -5,11 +5,11 @@ import {
   TextInput,
   TouchableOpacity,
   StyleSheet,
-  SafeAreaView,
   ScrollView,
   Alert,
   Share,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import { User, Copy, LogOut, Settings, Shield, Users, Trash2, Crown } from 'lucide-react-native';
 import { getDoc, doc, updateDoc, arrayRemove, arrayUnion, onSnapshot, collection, query, where } from 'firebase/firestore';

@@ -1,14 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { GOOGLE_PLACES_API_KEY } from '@env';
+import { GOOGLE_PLACES_API_KEY, OPENWEATHER_API_KEY } from '@env';
 
-// Speech recognition will be loaded lazily after app mounts
-let ExpoSpeechRecognitionModule = null;
-let speechRecognitionAvailable = false;
-
-// No-op hook that does nothing (used when speech recognition isn't available)
-const useSpeechRecognitionEvent = (_event, _callback) => {
-  // This is intentionally empty - it's a fallback when the module isn't loaded
-};
 import { onAuthStateChanged } from 'firebase/auth';
 import { useFonts } from 'expo-font';
 import {
@@ -23,13 +15,13 @@ import {
   SourceSans3_500Medium,
   SourceSans3_600SemiBold,
 } from '@expo-google-fonts/source-sans-3';
-import { doc, getDoc, setDoc, collection, addDoc, deleteDoc, updateDoc, onSnapshot, query, where, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, setDoc, collection, addDoc, deleteDoc, updateDoc, onSnapshot, query, where, writeBatch, arrayRemove } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
 import * as Notifications from 'expo-notifications';
 import * as Location from 'expo-location';
-import * as ExpoCalendar from 'expo-calendar';
+import * as ExpoCalendar from 'expo-calendar/legacy';
 import * as Clipboard from 'expo-clipboard';
 import * as Linking from 'expo-linking';
 import HouseholdSetup from './HouseholdSetup';
@@ -42,11 +34,12 @@ import { syncWidgetData, prepareWidgetData } from './widgetDataSync';
 import { ThemeProvider, useTheme } from './ThemeContext';
 import { lightColors, darkColors, getThemeColors, getCategoryColor as getThemeCategoryColor, getPriorityColor as getThemePriorityColor } from './theme';
 import { processRecipeQueue } from './recipeQueueProcessor';
-// TEMPORARILY DISABLED: react-native-draggable-flatlist crashes in Expo Go with New Architecture
-// TODO: Re-enable when Expo Go supports reanimated properly or when using a development build
-// import DraggableFlatList from 'react-native-draggable-flatlist';
-import { FlatList } from 'react-native'; // Using regular FlatList as fallback
-import { GestureHandlerRootView, Swipeable } from 'react-native-gesture-handler';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import ReorderableList, { reorderItems } from 'react-native-reorderable-list';
+import SwipeableRow, { SwipeDeleteAction } from './components/SwipeableRow';
+import DragTrigger from './components/DragTrigger';
+import { formatLocalDate, parseLocalDate } from './dateUtils';
 import FireworkEffect from './FireworkEffect';
 import LocationReminderToggle from './components/LocationReminderToggle';
 import locationReminderService from './services/LocationReminderService';
@@ -58,7 +51,7 @@ import {
   ScrollView,
   StyleSheet,
   Modal,
-  SafeAreaView,
+  FlatList,
   StatusBar,
   KeyboardAvoidingView,
   Platform,
@@ -142,6 +135,16 @@ const TAG_COLORS = [
 
 // Note: Notification handler is set once in services/notificationsHandler.js
 // to prevent "runtime not ready" crashes from duplicate registration
+
+// Loaded on first use so a missing native module can't stop the app from starting
+const getSpeechRecognition = () => {
+  try {
+    return require('expo-speech-recognition').ExpoSpeechRecognitionModule;
+  } catch (e) {
+    console.log('Speech recognition unavailable:', e.message);
+    return null;
+  }
+};
 
 export default function App() {
   // Load custom fonts (non-blocking, falls back to system fonts)
@@ -236,7 +239,6 @@ export default function App() {
   const [currentUserName, setCurrentUserName] = useState('');
 
   const [showFirework, setShowFirework] = useState(false);
-  const scheduledNotificationsRef = useRef({});
   const [userLocation, setUserLocation] = useState(null);
   const [showRestaurantDetails, setShowRestaurantDetails] = useState(false);
   const [restaurantDetails, setRestaurantDetails] = useState(null);
@@ -547,7 +549,7 @@ export default function App() {
 
       // Parse date and time
       const [hours, minutes] = time.split(':').map(Number);
-      const activityDate = new Date(date);
+      const activityDate = parseLocalDate(date);
       activityDate.setHours(hours, minutes, 0, 0);
       
       // Calculate notification time based on reminder time
@@ -569,13 +571,9 @@ export default function App() {
       const now = new Date();
       
       if (notificationTime <= now) {
-        console.log('Activity time is in the past or too close, not scheduling notification');
+        // Drop any reminder left over from before the activity was edited
+        await cancelActivityNotification(activityId);
         return;
-      }
-
-      // Cancel any existing notification for this activity
-      if (scheduledNotificationsRef.current[activityId]) {
-        await Notifications.cancelScheduledNotificationAsync(scheduledNotificationsRef.current[activityId]);
       }
 
       // Format the reminder text for the notification body
@@ -593,18 +591,18 @@ export default function App() {
       }
 
       // Schedule the new notification
-      const notificationId = await Notifications.scheduleNotificationAsync({
+      // A fixed identifier replaces the previous reminder, even after an app restart
+      await Notifications.scheduleNotificationAsync({
+        identifier: `activity_${activityId}`,
         content: {
           title: 'Activity Reminder',
           body: `${title} starts in ${reminderText} at ${time}`,
           sound: true,
           data: { activityId },
         },
-        trigger: notificationTime,
+        trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: notificationTime },
       });
 
-      // Store the notification ID
-      scheduledNotificationsRef.current[activityId] = notificationId;
       console.log(`Scheduled notification for activity ${activityId} at ${notificationTime}`);
     } catch (error) {
       console.error('Error scheduling notification:', error);
@@ -614,11 +612,7 @@ export default function App() {
   // Cancel notification for an activity
   const cancelActivityNotification = async (activityId) => {
     try {
-      if (scheduledNotificationsRef.current[activityId]) {
-        await Notifications.cancelScheduledNotificationAsync(scheduledNotificationsRef.current[activityId]);
-        delete scheduledNotificationsRef.current[activityId];
-        console.log(`Cancelled notification for activity ${activityId}`);
-      }
+      await Notifications.cancelScheduledNotificationAsync(`activity_${activityId}`);
     } catch (error) {
       console.error('Error cancelling notification:', error);
     }
@@ -657,26 +651,20 @@ export default function App() {
         notificationTime.setFullYear(notificationTime.getFullYear() + 1);
       }
 
-      const notificationId = `birthday_${personName}_${birthdayDate.getTime()}`;
-      
-      // Cancel any existing notification for this person
-      if (scheduledNotificationsRef.current[notificationId]) {
-        await Notifications.cancelScheduledNotificationAsync(scheduledNotificationsRef.current[notificationId]);
-      }
+      const notificationId = `birthday_${personName}`;
 
       // Schedule the notification
-      const scheduledId = await Notifications.scheduleNotificationAsync({
+      await Notifications.scheduleNotificationAsync({
+        identifier: notificationId,
         content: {
           title: 'Birthday Reminder',
           body: `${personName}'s birthday is in 1 week!`,
           sound: true,
           data: { personName, birthday },
         },
-        trigger: notificationTime,
+        trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: notificationTime },
       });
 
-      // Store the notification ID
-      scheduledNotificationsRef.current[notificationId] = scheduledId;
       console.log(`Scheduled birthday notification for ${personName} at ${notificationTime}`);
     } catch (error) {
       console.error('Error scheduling birthday notification:', error);
@@ -875,12 +863,17 @@ export default function App() {
       setRecipes([]);
     } else {
       // Listen to household document for permission mode changes
-      const householdUnsubscribe = onSnapshot(doc(db, 'households', householdId), (householdSnapshot) => {
+      householdUnsubscribe = onSnapshot(doc(db, 'households', householdId), (householdSnapshot) => {
         const currentUser = auth.currentUser;
         if (!currentUser) return; // Don't process if user is logged out
         
         if (householdSnapshot.exists()) {
           const householdData = householdSnapshot.data();
+          if (!householdSnapshot.metadata.fromCache && !(householdData.members || []).includes(currentUser.uid)) {
+            // Removed from the household by an admin
+            setHouseholdId(null);
+            return;
+          }
           const admins = householdData.admins || [];
           setIsAdmin(admins.includes(currentUser.uid));
           setPermissionMode(householdData.permissionMode || 'strict');
@@ -1081,12 +1074,8 @@ export default function App() {
       
       try {
         setWeatherLoading(true);
-        // REPLACE 'YOUR_OPENWEATHER_API_KEY' WITH YOUR ACTUAL API KEY
-        const OPENWEATHER_API_KEY = '928243ea20e678dd72650ce79e3bb699';
-        
-        if (OPENWEATHER_API_KEY === 'YOUR_OPENWEATHER_API_KEY') {
-          console.error('OpenWeather API key not set! Please add your API key.');
-          setWeatherLoading(false);
+        if (!OPENWEATHER_API_KEY) {
+          console.warn('OPENWEATHER_API_KEY is not set, weather is unavailable.');
           return;
         }
 
@@ -1213,7 +1202,7 @@ export default function App() {
         const formattedEvents = events.map(event => ({
           id: event.id,
           title: event.title || 'Untitled Event',
-          date: event.startDate ? new Date(event.startDate).toISOString().split('T')[0] : null,
+          date: event.startDate ? formatLocalDate(new Date(event.startDate)) : null,
           time: event.startDate ? new Date(event.startDate).toTimeString().slice(0, 5) : null,
           notes: event.notes || null,
           location: event.location || null,
@@ -1398,129 +1387,59 @@ export default function App() {
     }
   }, [activeTab, tabSettings?.calendar?.defaultView]);
 
-  // Handle Face ID authentication on app start or when Face ID is enabled
-  useEffect(() => {
-    const checkAndAuthenticate = async () => {
-      // Only show Face ID if user is logged in and Face ID is enabled
-      if (!user || !isFaceIdEnabled) {
-        setIsFaceIdAuthenticated(true); // Allow app access
+  // Face ID lock. Cancelling or failing keeps the app locked.
+  const isUnlockingRef = useRef(false);
+  const unlockWithFaceId = useCallback(async () => {
+    if (isUnlockingRef.current) return;
+    isUnlockingRef.current = true;
+    try {
+      const canAuthenticate =
+        (await LocalAuthentication.hasHardwareAsync()) && (await LocalAuthentication.isEnrolledAsync());
+      if (!canAuthenticate) {
+        // Biometrics were removed from the device, so the lock can't work
+        setIsFaceIdEnabled(false);
+        await AsyncStorage.setItem('faceIdEnabled', 'false');
         return;
       }
 
-      // Immediately require authentication when user is detected and Face ID is enabled
-      setIsFaceIdAuthenticated(false);
-
-      try {
-        // Check if device supports biometric authentication
-        const hasHardware = await LocalAuthentication.hasHardwareAsync();
-        if (!hasHardware) {
-          console.log('Biometric authentication not available');
-          setIsFaceIdAuthenticated(true);
-          // Disable Face ID if hardware not available
-          setIsFaceIdEnabled(false);
-          await AsyncStorage.setItem('faceIdEnabled', 'false');
-          return;
-        }
-
-        // Check if biometric records are enrolled
-        const isEnrolled = await LocalAuthentication.isEnrolledAsync();
-        if (!isEnrolled) {
-          console.log('No biometric records found');
-          setIsFaceIdAuthenticated(true);
-          // Disable Face ID if no biometrics enrolled
-          setIsFaceIdEnabled(false);
-          await AsyncStorage.setItem('faceIdEnabled', 'false');
-          return;
-        }
-
-        // Authenticate with Face ID
-        const result = await LocalAuthentication.authenticateAsync({
-          promptMessage: 'Unlock Life Organizer',
-          cancelLabel: 'Cancel',
-          disableDeviceFallback: false, // Allow passcode fallback if Face ID fails
-        });
-
-        if (result.success) {
-          setIsFaceIdAuthenticated(true);
-        } else {
-          // User cancelled or failed - disable Face ID to prevent lockout
-          console.log('Face ID authentication failed or cancelled:', result.error);
-          setIsFaceIdEnabled(false);
-          setIsFaceIdAuthenticated(true);
-          await AsyncStorage.setItem('faceIdEnabled', 'false');
-          Alert.alert(
-            'Face ID Disabled',
-            'Face ID authentication was cancelled or failed. Face ID has been disabled. You can re-enable it in Settings.',
-            [{ text: 'OK' }]
-          );
-        }
-      } catch (error) {
-        console.error('Face ID error:', error);
-        // Allow access if error occurs and disable Face ID
+      const result = await LocalAuthentication.authenticateAsync({
+        promptMessage: 'Unlock Life Organizer',
+        cancelLabel: 'Cancel',
+        disableDeviceFallback: false, // Allow passcode fallback if Face ID fails
+      });
+      if (result.success) {
         setIsFaceIdAuthenticated(true);
-        setIsFaceIdEnabled(false);
-        await AsyncStorage.setItem('faceIdEnabled', 'false');
       }
-    };
-
-    // Only check Face ID after user is set
-    if (user !== null) {
-      checkAndAuthenticate();
+    } catch (error) {
+      console.error('Face ID error:', error);
+    } finally {
+      isUnlockingRef.current = false;
     }
-  }, [user, isFaceIdEnabled]);
+  }, []);
 
-  // Handle app state changes to re-authenticate when returning from background
   useEffect(() => {
-    const subscription = AppState.addEventListener('change', nextAppState => {
-      if (nextAppState === 'active' && user && isFaceIdEnabled && !isFaceIdAuthenticated) {
-        // User returned to app and needs to authenticate
-        const authenticate = async () => {
-          try {
-            const hasHardware = await LocalAuthentication.hasHardwareAsync();
-            if (!hasHardware) {
-              setIsFaceIdAuthenticated(true);
-              setIsFaceIdEnabled(false);
-              await AsyncStorage.setItem('faceIdEnabled', 'false');
-              return;
-            }
+    if (!user || !isFaceIdEnabled) {
+      setIsFaceIdAuthenticated(true);
+      return undefined;
+    }
 
-            const isEnrolled = await LocalAuthentication.isEnrolledAsync();
-            if (!isEnrolled) {
-              setIsFaceIdAuthenticated(true);
-              setIsFaceIdEnabled(false);
-              await AsyncStorage.setItem('faceIdEnabled', 'false');
-              return;
-            }
+    setIsFaceIdAuthenticated(false);
+    unlockWithFaceId();
 
-            const result = await LocalAuthentication.authenticateAsync({
-              promptMessage: 'Unlock Life Organizer',
-              cancelLabel: 'Cancel',
-              disableDeviceFallback: false, // Allow passcode fallback
-            });
-
-            if (result.success) {
-              setIsFaceIdAuthenticated(true);
-            } else {
-              // Disable Face ID if authentication fails to prevent lockout
-              setIsFaceIdEnabled(false);
-              setIsFaceIdAuthenticated(true);
-              await AsyncStorage.setItem('faceIdEnabled', 'false');
-            }
-          } catch (error) {
-            console.error('Face ID error:', error);
-            setIsFaceIdAuthenticated(true);
-            setIsFaceIdEnabled(false);
-            await AsyncStorage.setItem('faceIdEnabled', 'false');
-          }
-        };
-        authenticate();
+    // Lock again when the app is backgrounded. The prompt itself only makes the app
+    // 'inactive', so it doesn't retrigger this.
+    let wasBackgrounded = false;
+    const subscription = AppState.addEventListener('change', (nextAppState) => {
+      if (nextAppState === 'background' && !isUnlockingRef.current) {
+        wasBackgrounded = true;
+        setIsFaceIdAuthenticated(false);
+      } else if (nextAppState === 'active' && wasBackgrounded) {
+        wasBackgrounded = false;
+        unlockWithFaceId();
       }
     });
-
-    return () => {
-      subscription?.remove();
-    };
-  }, [user, isFaceIdEnabled, isFaceIdAuthenticated]);
+    return () => subscription.remove();
+  }, [user, isFaceIdEnabled, unlockWithFaceId]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -1587,11 +1506,18 @@ export default function App() {
 
   // Show Face ID lock screen if authentication required
   if (user && isFaceIdEnabled && !isFaceIdAuthenticated) {
+    const lockColors = getThemeColors(theme);
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.loadingContainer}>
-            <Text style={styles.loadingText}>Authenticating...</Text>
+        <Text style={[styles.loadingText, { color: lockColors.text }]}>Life Organizer is locked</Text>
+        <TouchableOpacity onPress={unlockWithFaceId} style={{ marginTop: 24, padding: 12 }}>
+          <Text style={{ fontSize: 17, fontWeight: '600', color: lockColors.accent }}>Unlock</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => auth.signOut()} style={{ padding: 12 }}>
+          <Text style={{ fontSize: 15, color: lockColors.textSecondary }}>Sign out</Text>
+        </TouchableOpacity>
       </View>
     </SafeAreaView>
     </GestureHandlerRootView>
@@ -3330,6 +3256,19 @@ export default function App() {
     }
   };
 
+  const openSubtaskMoveMenu = (task, subtask) => {
+    const ordered = [...task.subtasks].sort((a, b) => (a.order || 0) - (b.order || 0));
+    const from = ordered.findIndex((entry) => entry.id === subtask.id);
+    const moveTo = (to) => () =>
+      reorderSubtasks(task.id, reorderItems(ordered, from, to).map((entry, order) => ({ ...entry, order })));
+
+    Alert.alert('Move subtask', subtask.title, [
+      ...(from > 0 ? [{ text: 'Move up', onPress: moveTo(from - 1) }] : []),
+      ...(from < ordered.length - 1 ? [{ text: 'Move down', onPress: moveTo(from + 1) }] : []),
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+
   // Circular Progress Component Helper
   const CircularProgress = ({ percentage, size = 32 }) => {
     const progressColor = percentage === 100 ? '#10B981' : '#3B82F6';
@@ -3595,20 +3534,8 @@ export default function App() {
   };
 
   const startVoiceRecording = async () => {
-    // Lazy load the speech recognition module
-    if (!ExpoSpeechRecognitionModule) {
-      try {
-        const speechModule = null; // require('expo-speech-recognition'); DISABLED
-        if (speechModule?.ExpoSpeechRecognitionModule) {
-          ExpoSpeechRecognitionModule = speechModule.ExpoSpeechRecognitionModule;
-          speechRecognitionAvailable = true;
-        }
-      } catch (e) {
-        console.log('Failed to load speech recognition:', e.message);
-      }
-    }
-
-    if (!ExpoSpeechRecognitionModule) {
+    const ExpoSpeechRecognitionModule = getSpeechRecognition();
+    if (!ExpoSpeechRecognitionModule?.isRecognitionAvailable()) {
       Alert.alert('Not Available', 'Speech recognition is not available on this device. Please make sure Siri & Dictation are enabled in Settings.');
       return;
     }
@@ -3725,61 +3652,16 @@ export default function App() {
   };
 
   const stopVoiceRecording = () => {
-    if (ExpoSpeechRecognitionModule) {
-      try {
-        ExpoSpeechRecognitionModule.stop();
-      } catch (e) {
-        console.log('Error stopping speech recognition:', e);
-      }
+    // The 'end' event still has to deliver the transcript, so keep the listeners until then
+    try {
+      getSpeechRecognition()?.stop();
+    } catch (e) {
+      console.log('Error stopping speech recognition:', e);
+      cleanupSpeechListeners();
     }
     pulseAnim.stopAnimation();
     pulseAnim.setValue(1);
     setIsVoiceRecording(false);
-    cleanupSpeechListeners();
-  };
-
-  const handleReorderItems = async (data) => {
-    // Update local state immediately
-    setItems(data);
-    
-    // Update order in Firebase
-    try {
-      const batch = [];
-      data.forEach((item, index) => {
-        if (item.id) {
-          batch.push(
-            updateDoc(doc(db, 'households', householdId, 'items', item.id), {
-              order: index
-            })
-          );
-        }
-      });
-      await Promise.all(batch);
-    } catch (error) {
-      console.error('Error updating order:', error);
-    }
-  };
-
-  const handleReorderActivities = async (data) => {
-    // Update local state immediately
-    setActivities(data);
-    
-    // Update order in Firebase
-    try {
-      const batch = [];
-      data.forEach((activity, index) => {
-        if (activity.id) {
-          batch.push(
-            updateDoc(doc(db, 'households', householdId, 'activities', activity.id), {
-              order: index
-            })
-          );
-        }
-      });
-      await Promise.all(batch);
-    } catch (error) {
-      console.error('Error updating activity order:', error);
-    }
   };
 
   // Grocery category inference - smart categorization from item title
@@ -4110,75 +3992,28 @@ export default function App() {
     );
   };
 
-  const handleReorderCategory = async (category, data) => {
+  const handleReorderIdeas = async (reordered) => {
     const currentUser = auth.currentUser;
-    if (!currentUser) {
-      console.error('User not authenticated');
-      return;
-    }
+    if (!currentUser) return;
 
-    // Update local state immediately (replaces items with reordered subset to match existing pattern)
-    if (category === 'ideas') {
-      // For ideas, update the appropriate state based on whether items are personal or household
-      const householdIdeas = data.filter(item => !item.isPersonal);
-      
-      // Update items state with household ideas
-      setItems(householdIdeas);
-      
-      // Don't update personalIdeas state here - let Firebase listener update it
-    } else {
-    setItems(data);
-    }
+    const orderById = new Map(reordered.map((idea, index) => [idea.id, index]));
+    const applyOrder = (list) =>
+      list.map((entry) => (orderById.has(entry.id) ? { ...entry, order: orderById.get(entry.id) } : entry));
+    setItems(applyOrder);
+    setPersonalIdeas(applyOrder);
 
     try {
-      const batch = [];
-      
-      if (category === 'ideas') {
-        // Separate personal and household ideas and reindex separately
-        const householdIdeas = data.filter(item => !item.isPersonal);
-        const personalIdeas = data.filter(item => item.isPersonal);
-        
-        // Update household ideas with their own indices
-        householdIdeas.forEach((item, index) => {
-          if (item.id && householdId) {
-            batch.push(
-              updateDoc(doc(db, 'households', householdId, 'items', item.id), {
-                order: index,
-              })
-            );
-          }
-        });
-        
-        // Update personal ideas with their own indices
-        personalIdeas.forEach((item, index) => {
-          if (item.id) {
-            batch.push(
-              updateDoc(doc(db, 'users', currentUser.uid, 'personalIdeas', item.id), {
-                order: index,
-              })
-            );
-          }
-        });
-      } else {
-        // For other categories, just use the provided order
-      data.forEach((item, index) => {
-        if (item.id) {
-            if (!householdId) {
-              console.error('No household found for household item');
-              return;
-            }
-          batch.push(
-            updateDoc(doc(db, 'households', householdId, 'items', item.id), {
-              order: index,
-            })
-          );
+      const batch = writeBatch(db);
+      reordered.forEach((idea, order) => {
+        if (idea.isPersonal) {
+          batch.update(doc(db, 'users', currentUser.uid, 'personalIdeas', idea.id), { order });
+        } else if (householdId) {
+          batch.update(doc(db, 'households', householdId, 'items', idea.id), { order });
         }
       });
-      }
-      
-      await Promise.all(batch);
+      await batch.commit();
     } catch (error) {
-      console.error('Error updating category order:', error);
+      console.error('Error updating idea order:', error);
     }
   };
 
@@ -4208,12 +4043,6 @@ export default function App() {
     Keyboard.dismiss();
 
     setDateFieldType(fieldType);
-
-    // Helper to parse date string as local date
-    const parseLocalDate = (dateStr) => {
-      const [year, month, day] = dateStr.split('-').map(Number);
-      return new Date(year, month - 1, day);
-    };
 
     const currentDate = fieldType === 'activityDate' && newItem.date
       ? parseLocalDate(newItem.date)
@@ -5378,7 +5207,7 @@ export default function App() {
       const steps = normalizeSteps(recipePayload.steps || recipePayload.instructions);
 
       const recipeDoc = {
-        title: '',
+        title: recipePayload.title || '',
         sourceUrl: recipePayload.sourceUrl || url,
         sourceName: recipePayload.sourceName || recipePayload.author || '',
         thumbnail: recipePayload.thumbnail || recipePayload.image || '',
@@ -6160,37 +5989,14 @@ export default function App() {
           );
         };
 
-        const renderRightActions = (progress, dragX) => {
-          const scale = dragX.interpolate({
-            inputRange: [-100, 0],
-            outputRange: [1, 0.5],
-            extrapolate: 'clamp',
-          });
-          const opacity = dragX.interpolate({
-            inputRange: [-100, -50, 0],
-            outputRange: [1, 0.8, 0],
-            extrapolate: 'clamp',
-          });
-
-          return (
-            <TouchableOpacity
-              onPress={handleDeleteTask}
-              activeOpacity={0.8}
-            >
-              <Animated.View
-                style={[
-                  dynamicStyles.swipeDeleteAction,
-                  { opacity, transform: [{ scale }] },
-                ]}
-              >
-                <Trash2 size={22} color="#fff" />
-              </Animated.View>
-            </TouchableOpacity>
-          );
-        };
+        const renderRightActions = (_progress, translation) => (
+          <SwipeDeleteAction translation={translation} onPress={handleDeleteTask} style={dynamicStyles.swipeDeleteAction}>
+            <Trash2 size={22} color="#fff" />
+          </SwipeDeleteAction>
+        );
 
         return (
-          <Swipeable
+          <SwipeableRow
             key={task.id}
             renderRightActions={renderRightActions}
             rightThreshold={40}
@@ -6239,7 +6045,7 @@ export default function App() {
                 )}
               </View>
             </TouchableOpacity>
-          </Swipeable>
+          </SwipeableRow>
         );
       };
 
@@ -6584,7 +6390,7 @@ export default function App() {
 
       // Render personal wishlist item
       const renderWishlistItem = (item) => (
-        <Swipeable
+        <SwipeableRow
           key={item.id}
           renderRightActions={() => (
             <View style={styles.swipeActionContainer}>
@@ -6632,7 +6438,7 @@ export default function App() {
               )}
             </View>
           </TouchableOpacity>
-        </Swipeable>
+        </SwipeableRow>
       );
 
       return (
@@ -6695,7 +6501,7 @@ export default function App() {
           ...personalActivities,
           ...(showAppleCalendar ? appleCalendarEvents : [])
         ];
-        const selectedDateStr = selectedDate.toISOString().split('T')[0];
+        const selectedDateStr = formatLocalDate(selectedDate);
         return allEvents
           .filter(event => {
             if (!event.date) return false;
@@ -6787,19 +6593,19 @@ export default function App() {
               // Previous month
               dayNumber = prevMonthDays - firstDay + cellIndex + 1;
               const prevMonthDate = new Date(selectedDate.getFullYear(), selectedDate.getMonth() - 1, dayNumber);
-              dateStr = prevMonthDate.toISOString().split('T')[0];
+              dateStr = formatLocalDate(prevMonthDate);
             } else if (dayCount <= daysInMonth) {
               // Current month
               dayNumber = dayCount;
               isCurrentMonthDay = true;
               const currentDate = new Date(selectedDate.getFullYear(), selectedDate.getMonth(), dayNumber);
-              dateStr = currentDate.toISOString().split('T')[0];
+              dateStr = formatLocalDate(currentDate);
               dayCount++;
             } else {
               // Next month
               dayNumber = nextMonthDay;
               const nextMonthDate = new Date(selectedDate.getFullYear(), selectedDate.getMonth() + 1, dayNumber);
-              dateStr = nextMonthDate.toISOString().split('T')[0];
+              dateStr = formatLocalDate(nextMonthDate);
               nextMonthDay++;
             }
 
@@ -6858,7 +6664,7 @@ export default function App() {
       };
 
       const renderEventCard = (event) => {
-        const eventDate = new Date(event.date);
+        const eventDate = parseLocalDate(event.date);
         const dayNum = eventDate.getDate();
         const monthShort = eventDate.toLocaleDateString('en-US', { month: 'short' }).toUpperCase();
         const isAllDay = !event.time || parseTimeToMinutes(event.time) === null;
@@ -7027,37 +6833,14 @@ export default function App() {
                   );
                 };
 
-                const renderRightActions = (progress, dragX) => {
-                  const scale = dragX.interpolate({
-                    inputRange: [-100, 0],
-                    outputRange: [1, 0.5],
-                    extrapolate: 'clamp',
-                  });
-                  const opacity = dragX.interpolate({
-                    inputRange: [-100, -50, 0],
-                    outputRange: [1, 0.8, 0],
-                    extrapolate: 'clamp',
-                  });
-
-                  return (
-                    <TouchableOpacity
-                      onPress={handleDeleteRecipe}
-                      activeOpacity={0.8}
-                    >
-                      <Animated.View
-                        style={[
-                          dynamicStyles.swipeDeleteAction,
-                          { opacity, transform: [{ scale }] },
-                        ]}
-                      >
-                        <Trash2 size={22} color="#fff" />
-                      </Animated.View>
-                    </TouchableOpacity>
-                  );
-                };
+                const renderRightActions = (_progress, translation) => (
+                  <SwipeDeleteAction translation={translation} onPress={handleDeleteRecipe} style={dynamicStyles.swipeDeleteAction}>
+                    <Trash2 size={22} color="#fff" />
+                  </SwipeDeleteAction>
+                );
 
                 return (
-                  <Swipeable
+                  <SwipeableRow
                     key={recipe.id}
                     renderRightActions={renderRightActions}
                     overshootRight={false}
@@ -7102,7 +6885,7 @@ export default function App() {
                         )}
                       </View>
                     </TouchableOpacity>
-                  </Swipeable>
+                  </SwipeableRow>
                 );
               })
             )}
@@ -7251,7 +7034,7 @@ export default function App() {
       );
 
       return (
-        <Swipeable
+        <SwipeableRow
           key={item.id}
           renderRightActions={renderRightActions}
           onSwipeableRightOpen={() => deleteItem(item.id)}
@@ -7260,7 +7043,7 @@ export default function App() {
           enabled={!isActive}
         >
           {ListContent}
-        </Swipeable>
+        </SwipeableRow>
       );
       };
 
@@ -7515,15 +7298,11 @@ export default function App() {
                 <Text style={dynamicStyles.emptyStateSubtext}>Tap the + button to add your first item</Text>
               </View>
             ) : (
-              // TEMPORARILY USING FlatList instead of DraggableFlatList - drag to reorder disabled
-              <FlatList
+              <ReorderableList
                 data={orderedIdeas}
-                // onDragEnd={({ data }) => handleReorderCategory('ideas', data)} // DISABLED: DraggableFlatList feature
+                onReorder={({ from, to }) => handleReorderIdeas(reorderItems(orderedIdeas, from, to))}
                 keyExtractor={(item) => item.id.toString()}
                 renderItem={({ item }) => {
-                  // Note: drag and isActive removed - DraggableFlatList features disabled
-                  const drag = () => {}; // Stub for compatibility
-                  const isActive = false; // Stub for compatibility
                   const handleDeleteIdea = () => {
                     Alert.alert(
                       'Delete Idea',
@@ -7541,41 +7320,15 @@ export default function App() {
                     );
                   };
 
-                  const renderRightActions = (progress, dragX) => {
-                    const scale = dragX.interpolate({
-                      inputRange: [-100, 0],
-                      outputRange: [1, 0.5],
-                      extrapolate: 'clamp',
-                    });
-                    const opacity = dragX.interpolate({
-                      inputRange: [-100, -50, 0],
-                      outputRange: [1, 0.8, 0],
-                      extrapolate: 'clamp',
-                    });
-
-                    return (
-                      <TouchableOpacity
-                        onPress={handleDeleteIdea}
-                        activeOpacity={0.8}
-                      >
-                        <Animated.View
-                          style={[
-                            dynamicStyles.swipeDeleteAction,
-                            { opacity, transform: [{ scale }] },
-                          ]}
-                        >
-                          <Trash2 size={22} color="#fff" />
-                        </Animated.View>
-                      </TouchableOpacity>
-                    );
-                  };
+                  const renderRightActions = (_progress, translation) => (
+                    <SwipeDeleteAction translation={translation} onPress={handleDeleteIdea} style={dynamicStyles.swipeDeleteAction}>
+                      <Trash2 size={22} color="#fff" />
+                    </SwipeDeleteAction>
+                  );
 
                   const IdeaContent = (
-                  <TouchableOpacity
+                  <DragTrigger
                     onPress={() => openEditForm(item, 'item')}
-                    onLongPress={drag}
-                    disabled={isActive}
-                    style={{ opacity: isActive ? 0.5 : 1 }}
                   >
                     <View style={dynamicStyles.ideaCard}>
                       <View style={dynamicStyles.ideaCardHeader}>
@@ -7639,20 +7392,19 @@ export default function App() {
                         </View>
                       </View>
                     </View>
-                  </TouchableOpacity>
+                  </DragTrigger>
                   );
 
                   return (
-                    <Swipeable
+                    <SwipeableRow
                       key={item.id}
                       renderRightActions={renderRightActions}
                       rightThreshold={40}
                       overshootRight={false}
                       friction={2}
-                      enabled={!isActive}
                     >
                       {IdeaContent}
-                    </Swipeable>
+                    </SwipeableRow>
                   );
                 }}
                 contentContainerStyle={{ paddingBottom: 100, paddingHorizontal: 0 }}
@@ -7954,37 +7706,14 @@ export default function App() {
                           );
                         };
 
-                        const renderRightActions = (progress, dragX) => {
-                          const scale = dragX.interpolate({
-                            inputRange: [-100, 0],
-                            outputRange: [1, 0.5],
-                            extrapolate: 'clamp',
-                          });
-                          const opacity = dragX.interpolate({
-                            inputRange: [-100, -50, 0],
-                            outputRange: [1, 0.8, 0],
-                            extrapolate: 'clamp',
-                          });
-
-                          return (
-                            <TouchableOpacity
-                              onPress={handleDeleteGrocery}
-                              activeOpacity={0.8}
-                            >
-                              <Animated.View
-                                style={[
-                                  dynamicStyles.swipeDeleteAction,
-                                  { opacity, transform: [{ scale }] },
-                                ]}
-                              >
-                                <Trash2 size={22} color="#fff" />
-                              </Animated.View>
-                            </TouchableOpacity>
-                          );
-                        };
+                        const renderRightActions = (_progress, translation) => (
+                          <SwipeDeleteAction translation={translation} onPress={handleDeleteGrocery} style={dynamicStyles.swipeDeleteAction}>
+                            <Trash2 size={22} color="#fff" />
+                          </SwipeDeleteAction>
+                        );
 
                         return (
-                          <Swipeable
+                          <SwipeableRow
                             key={item.id}
                             renderRightActions={renderRightActions}
                             rightThreshold={40}
@@ -8018,7 +7747,7 @@ export default function App() {
                                 )}
                               </View>
                             </TouchableOpacity>
-                          </Swipeable>
+                          </SwipeableRow>
                         );
                       })}
                     </View>
@@ -8072,37 +7801,14 @@ export default function App() {
                         );
                       };
 
-                      const renderRightActions = (progress, dragX) => {
-                        const scale = dragX.interpolate({
-                          inputRange: [-100, 0],
-                          outputRange: [1, 0.5],
-                          extrapolate: 'clamp',
-                        });
-                        const opacity = dragX.interpolate({
-                          inputRange: [-100, -50, 0],
-                          outputRange: [1, 0.8, 0],
-                          extrapolate: 'clamp',
-                        });
-
-                        return (
-                          <TouchableOpacity
-                            onPress={handleDeleteOtherShop}
-                            activeOpacity={0.8}
-                          >
-                            <Animated.View
-                              style={[
-                                dynamicStyles.swipeDeleteAction,
-                                { opacity, transform: [{ scale }] },
-                              ]}
-                            >
-                              <Trash2 size={22} color="#fff" />
-                            </Animated.View>
-                          </TouchableOpacity>
-                        );
-                      };
+                      const renderRightActions = (_progress, translation) => (
+                        <SwipeDeleteAction translation={translation} onPress={handleDeleteOtherShop} style={dynamicStyles.swipeDeleteAction}>
+                          <Trash2 size={22} color="#fff" />
+                        </SwipeDeleteAction>
+                      );
 
                       return (
-                        <Swipeable
+                        <SwipeableRow
                           key={item.id}
                           renderRightActions={renderRightActions}
                           rightThreshold={40}
@@ -8141,7 +7847,7 @@ export default function App() {
                               )}
                             </View>
                           </TouchableOpacity>
-                        </Swipeable>
+                        </SwipeableRow>
                       );
                     })
                   )}
@@ -8228,17 +7934,6 @@ export default function App() {
       padding: 16,
       backgroundColor: themeColors.background,
     },
-    emptyStateText: {
-      color: themeColors.textSecondary,
-      fontSize: 18,
-      fontWeight: '600',
-      marginTop: 16,
-    },
-    emptyStateSubtext: {
-      color: themeColors.textSecondary,
-      fontSize: 14,
-      marginTop: 8,
-    },
     itemCard: {
       backgroundColor: themeColors.surface,
       borderRadius: 8,
@@ -8285,15 +7980,6 @@ export default function App() {
       color: themeColors.textSecondary,
       fontSize: 14,
       fontWeight: '500',
-    },
-    checkbox: {
-      width: 20,
-      height: 20,
-      borderRadius: 4,
-      borderWidth: 2,
-      borderColor: themeColors.textSecondary,
-      alignItems: 'center',
-      justifyContent: 'center',
     },
     tabText: {
       color: themeColors.textSecondary,
@@ -8422,12 +8108,6 @@ export default function App() {
       color: themeColors.text,
     },
     // Section Headers
-    sectionTitle: {
-      fontFamily: 'PlayfairDisplay_400Regular_Italic',
-      fontSize: 22,
-      color: themeColors.text,
-      marginBottom: 12,
-    },
     sectionSubtitle: {
       fontSize: 14,
       color: themeColors.textSecondary,
@@ -8857,29 +8537,6 @@ export default function App() {
       marginBottom: 16,
       maxHeight: 60,
     },
-    ideaCard: {
-      backgroundColor: themeColors.surface,
-      borderRadius: 16,
-      padding: 18,
-      marginHorizontal: 16,
-      marginBottom: 12,
-      borderWidth: 1,
-      borderColor: themeColors.border,
-      overflow: 'hidden',
-    },
-    ideaTitle: {
-      fontSize: 17,
-      fontWeight: '600',
-      color: themeColors.text,
-      flex: 1,
-      flexShrink: 1,
-      marginRight: 12,
-    },
-    ideaDescription: {
-      fontSize: 14,
-      color: themeColors.textSecondary,
-      lineHeight: 20,
-    },
     ideaCardHeader: {
       flexDirection: 'row',
       justifyContent: 'space-between',
@@ -9283,28 +8940,8 @@ export default function App() {
       fontSize: 14,
       color: themeColors.textSecondary,
     },
-    restaurantCard: {
-      backgroundColor: themeColors.surface,
-      borderRadius: 16,
-      padding: 16,
-      marginHorizontal: 16,
-      marginBottom: 12,
-      borderWidth: 1,
-      borderColor: themeColors.border,
-    },
     restaurantInfo: {
       flex: 1,
-    },
-    restaurantName: {
-      fontSize: 17,
-      fontWeight: '600',
-      color: themeColors.text,
-      marginBottom: 4,
-    },
-    restaurantCuisine: {
-      fontSize: 14,
-      color: themeColors.textSecondary,
-      marginBottom: 6,
     },
     restaurantRating: {
       flexDirection: 'row',
@@ -10702,15 +10339,11 @@ export default function App() {
                   {/* Subtasks Section */}
                   {!isActivity && item.subtasks && item.subtasks.length > 0 && expandedTasks[item.id] && (
                     <View style={styles.subtasksContainer}>
-                      {/* TEMPORARILY USING FlatList instead of DraggableFlatList */}
                       <FlatList
                         data={[...item.subtasks].sort((a, b) => (a.order || 0) - (b.order || 0))}
-                        // onDragEnd={({ data }) => reorderSubtasks(item.id, data)} // DISABLED
                         keyExtractor={(subtask) => subtask.id.toString()}
                         scrollEnabled={false}
                         renderItem={({ item: subtask }) => {
-                          const drag = () => {}; // Stub
-                          const isSubtaskActive = false; // Stub
                           const renderSubtaskRightActions = () => {
                             return (
                               <View style={styles.swipeActionContainer}>
@@ -10725,14 +10358,13 @@ export default function App() {
                           const isEditing = editingSubtask?.taskId === item.id && editingSubtask?.subtaskId === subtask.id;
                           
                           return (
-                            <Swipeable
+                            <SwipeableRow
                               renderRightActions={renderSubtaskRightActions}
                               onSwipeableRightOpen={() => {
                                 deleteSubtask(item.id, subtask.id);
                               }}
                               rightThreshold={60}
                               overshootRight={false}
-                              enabled={!isSubtaskActive}
                             >
                               <View style={styles.subtaskItem}>
                                 <View style={styles.subtaskConnector} />
@@ -10791,8 +10423,7 @@ export default function App() {
                                         setEditingSubtask({ taskId: item.id, subtaskId: subtask.id });
                                         setNewSubtaskTitle(subtask.title);
                                       }}
-                                      onLongPress={drag}
-                                      disabled={isSubtaskActive}
+                                      onLongPress={() => openSubtaskMoveMenu(item, subtask)}
                                     >
                                       <Text style={[styles.subtaskTitle, subtask.completed && styles.completedText]}>
                                         {subtask.title}
@@ -10801,7 +10432,7 @@ export default function App() {
                                   </View>
                                 )}
                               </View>
-                            </Swipeable>
+                            </SwipeableRow>
                           );
                         }}
                       />
@@ -10881,7 +10512,7 @@ export default function App() {
             
             if (canSwipeDelete) {
               return (
-                <Swipeable
+                <SwipeableRow
                   key={item.id}
                   renderRightActions={renderRightActions}
                   onSwipeableRightOpen={() => {
@@ -10892,7 +10523,7 @@ export default function App() {
                   containerStyle={{ backgroundColor: 'transparent' }}
                 >
                   {TaskComponent}
-                </Swipeable>
+                </SwipeableRow>
               );
             }
             
@@ -10909,9 +10540,8 @@ export default function App() {
         )}
       </ScrollView>
     ) : todoFilter === 'tasks' ? (
-      // Filter: Tasks - Draggable list sorted by priority
+      // Filter: Tasks - List sorted by priority
       <View style={dynamicStyles.content}>
-        {/* TEMPORARILY USING FlatList instead of DraggableFlatList */}
         <FlatList
           data={(() => {
             // Create a copy and sort by priority
@@ -10933,11 +10563,8 @@ export default function App() {
             });
             return sorted;
           })()}
-          // onDragEnd={({ data }) => handleReorderItems(data)} // DISABLED
           keyExtractor={(item) => item.id.toString()}
           renderItem={({ item }) => {
-            const drag = () => {}; // Stub
-            const isActive = false; // Stub
             const isPersonal = item.isPersonal;
             const editType = isPersonal ? 'personalTask' : 'item';
             const currentUser = auth.currentUser;
@@ -10957,7 +10584,7 @@ export default function App() {
             };
             
             return (
-            <Swipeable
+            <SwipeableRow
               renderRightActions={renderRightActions}
               onSwipeableRightOpen={() => {
                 if (canDelete) {
@@ -10966,7 +10593,6 @@ export default function App() {
               }}
               rightThreshold={80}
               overshootRight={false}
-              enabled={!isActive}
               containerStyle={{ backgroundColor: 'transparent' }}
             >
             <TouchableOpacity 
@@ -10982,9 +10608,6 @@ export default function App() {
                   Alert.alert('Permission Denied', 'You can only edit items you created');
                 }
               }}
-              onLongPress={isPersonal ? undefined : drag}
-                disabled={isActive}
-              style={{ opacity: isActive ? 0.5 : 1 }}
             >
               <View style={dynamicStyles.itemCard}>
                 {item.priority && (
@@ -11098,15 +10721,11 @@ export default function App() {
                 {/* Subtasks Section */}
                 {item.subtasks && item.subtasks.length > 0 && expandedTasks[item.id] && (
                   <View style={styles.subtasksContainer}>
-                    {/* TEMPORARILY USING FlatList instead of DraggableFlatList */}
                     <FlatList
                       data={[...item.subtasks].sort((a, b) => (a.order || 0) - (b.order || 0))}
-                      // onDragEnd={({ data }) => reorderSubtasks(item.id, data)} // DISABLED
                       keyExtractor={(subtask) => subtask.id.toString()}
                       scrollEnabled={false}
                       renderItem={({ item: subtask }) => {
-                        const drag = () => {}; // Stub
-                        const isSubtaskActive = false; // Stub
                         const renderSubtaskRightActions = () => {
                           return (
                             <View style={styles.swipeActionContainer}>
@@ -11121,14 +10740,13 @@ export default function App() {
                         const isEditing = editingSubtask?.taskId === item.id && editingSubtask?.subtaskId === subtask.id;
                         
                         return (
-                          <Swipeable
+                          <SwipeableRow
                             renderRightActions={renderSubtaskRightActions}
                             onSwipeableRightOpen={() => {
                               deleteSubtask(item.id, subtask.id);
                             }}
                             rightThreshold={60}
                             overshootRight={false}
-                            enabled={!isSubtaskActive}
                           >
                             <View style={styles.subtaskItem}>
                               <View style={styles.subtaskConnector} />
@@ -11187,8 +10805,7 @@ export default function App() {
                                       setEditingSubtask({ taskId: item.id, subtaskId: subtask.id });
                                       setNewSubtaskTitle(subtask.title);
                                     }}
-                                    onLongPress={drag}
-                                    disabled={isSubtaskActive}
+                                    onLongPress={() => openSubtaskMoveMenu(item, subtask)}
                                   >
                                     <Text style={[styles.subtaskTitle, subtask.completed && styles.completedText]}>
                                       {subtask.title}
@@ -11197,7 +10814,7 @@ export default function App() {
                                 </View>
                               )}
                             </View>
-                          </Swipeable>
+                          </SwipeableRow>
                         );
                       }}
                     />
@@ -11273,7 +10890,7 @@ export default function App() {
                 )}
               </View>
             </TouchableOpacity>
-            </Swipeable>
+            </SwipeableRow>
             );
           }}
           contentContainerStyle={{ paddingBottom: 16 }}
@@ -11304,16 +10921,12 @@ export default function App() {
         )}
       </View>
     ) : (
-      // Filter: Activities - Draggable list
+      // Filter: Activities
       <View style={dynamicStyles.content}>
-        {/* TEMPORARILY USING FlatList instead of DraggableFlatList */}
         <FlatList
           data={getFilteredActivities()}
-          // onDragEnd={({ data }) => handleReorderActivities(data)} // DISABLED
           keyExtractor={(item) => item.id.toString()}
           renderItem={({ item }) => {
-            const drag = () => {}; // Stub
-            const isActive = false; // Stub
             const isPersonal = item.isPersonal;
             const editType = isPersonal ? 'personalActivity' : 'activity';
             return (
@@ -11322,9 +10935,7 @@ export default function App() {
                 // Show activity detail popup
                 setSelectedActivity(item);
               }}
-              onLongPress={isPersonal ? undefined : drag}
-              disabled={isActive || isPersonal}
-              style={{ opacity: isActive ? 0.5 : 1 }}
+              disabled={isPersonal}
             >
               <View style={dynamicStyles.itemCard}>
                 <View style={styles.itemHeader}>
@@ -13402,7 +13013,7 @@ export default function App() {
                       <Text style={dynamicStyles.personProfileEmptyText}>No gift ideas yet</Text>
                     ) : (
                       personGifts.map(gift => (
-                        <Swipeable
+                        <SwipeableRow
                           key={gift.id}
                           renderRightActions={() => (
                             <View style={styles.swipeActionContainer}>
@@ -13450,7 +13061,7 @@ export default function App() {
                               </Text>
                             )}
                           </TouchableOpacity>
-                        </Swipeable>
+                        </SwipeableRow>
                       ))
                     )}
                   </View>
@@ -13519,6 +13130,12 @@ export default function App() {
             try {
               const currentUser = auth.currentUser;
               if (currentUser) {
+                if (householdId) {
+                  await updateDoc(doc(db, 'households', householdId), {
+                    members: arrayRemove(currentUser.uid),
+                    admins: arrayRemove(currentUser.uid),
+                  });
+                }
                 await updateDoc(doc(db, 'users', currentUser.uid), {
                   householdId: null,
                 });
@@ -14306,35 +13923,11 @@ const styles = StyleSheet.create({
     marginTop: 8,
     fontWeight: '500',
   },
-  activityCard: {
-    backgroundColor: '#ffffff',
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 12,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.06,
-    shadowRadius: 8,
-    elevation: 2,
-    borderWidth: 1,
-    borderColor: '#e7e5e4',
-  },
   activityCardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 8,
-  },
-  activityTime: {
-    color: '#6b7280',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  activityTitle: {
-    fontFamily: 'PlayfairDisplay_600SemiBold',
-    color: '#1f2933',
-    fontSize: 16,
-    marginBottom: 4,
   },
   activityDate: {
     color: '#6b7280',
@@ -14372,12 +13965,6 @@ const styles = StyleSheet.create({
     color: '#1f2933',
     fontSize: 18,
     marginTop: 8,
-  },
-  birthdayBadge: {
-    color: '#EC4899',
-    fontSize: 12,
-    fontWeight: '500',
-    marginTop: 4,
   },
   giftCount: {
     color: '#6b7280',
@@ -15903,16 +15490,6 @@ const styles = StyleSheet.create({
     color: '#1f2933',
     fontSize: 14,
   },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#fdfaf5',
-  },
-  loadingText: {
-    color: '#1f2933',
-    fontSize: 18,
-  },
   profileButton: {
     padding: 8,
     justifyContent: 'center',
@@ -15998,14 +15575,6 @@ const styles = StyleSheet.create({
     fontSize: 24,
     fontWeight: 'bold',
     color: '#10B981',
-  },
-  sectionHeader: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    color: '#1f2933',
-    marginTop: 16,
-    marginBottom: 8,
-    marginLeft: 16,
   },
   filterButton: {
     backgroundColor: '#f8f5f0',
@@ -16170,11 +15739,6 @@ const styles = StyleSheet.create({
   restaurantDetailsSection: {
     marginBottom: 24,
   },
-  restaurantName: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    flex: 1,
-  },
   ratingContainer: {
     marginBottom: 12,
   },
@@ -16207,16 +15771,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 22,
     marginTop: 8,
-  },
-  sectionHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 8,
-  },
-  sectionTitle: {
-    fontSize: 18,
-    fontWeight: '600',
   },
   sectionContent: {
     fontSize: 15,

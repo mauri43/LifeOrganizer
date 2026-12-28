@@ -1,18 +1,11 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Platform, NativeModules } from 'react-native';
-
-const APP_GROUP_IDENTIFIER = 'group.com.mauricio.lifeorganizer';
-const WIDGET_DATA_KEY = 'widgetData';
-
-// For iOS, we'll use a native module to write to App Group UserDefaults
-// For now, we'll use AsyncStorage and create a bridge
+import AppGroup from './modules/app-group';
 
 /**
  * Sync today's data to widget
  * This function should be called whenever tasks or activities are updated
  */
 export const syncWidgetData = async (data) => {
-  if (Platform.OS !== 'ios') {
+  if (!AppGroup) {
     return; // Widgets are iOS-only
   }
 
@@ -25,19 +18,7 @@ export const syncWidgetData = async (data) => {
       lastUpdated: new Date().toISOString(),
     };
 
-    // Store in AsyncStorage (will be synced to App Group via native module)
-    await AsyncStorage.setItem(WIDGET_DATA_KEY, JSON.stringify(widgetData));
-    
-    // Also try to write directly to App Group container if native module is available
-    if (NativeModules?.WidgetDataManager) {
-      try {
-        await NativeModules.WidgetDataManager.setWidgetData(JSON.stringify(widgetData));
-      } catch (nativeError) {
-        console.log('Native module not available, using AsyncStorage fallback');
-      }
-    }
-    
-    console.log('Widget data synced successfully');
+    await AppGroup.setWidgetData(JSON.stringify(widgetData));
   } catch (error) {
     console.error('Error syncing widget data:', error);
   }

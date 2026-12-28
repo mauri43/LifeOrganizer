@@ -3,7 +3,7 @@
     "name": "LifeOrganizerSimple",
     "slug": "LifeOrganizerSimple",
     "scheme": "lifeorganizer",
-    "version": "2.1.6",
+    "version": "2.2.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -34,14 +34,25 @@
           "calendarPermission": "Allow $(PRODUCT_NAME) to access your calendar to display events."
         }
       ],
-      "./plugins/withIosWidget",
-      "./plugins/withIosShareExtension"
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "resizeMode": "contain",
+          "backgroundColor": "#ffffff"
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow $(PRODUCT_NAME) to use the microphone for voice-to-text ideas.",
+          "speechRecognitionPermission": "Allow $(PRODUCT_NAME) to use speech recognition to transcribe your voice into ideas."
+        }
+      ],
+      "@react-native-community/datetimepicker",
+      "expo-font",
+      "@bacons/apple-targets"
     ],
-    "splash": {
-      "image": "./assets/splash-icon.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
-    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.mauricio.lifeorganizer",
@@ -66,14 +77,14 @@
           "group.com.mauricio.lifeorganizer"
         ]
       },
-      "buildNumber": "26"
+      "buildNumber": "27",
+      "appleTeamId": "5X5ZPGT62N"
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#FFB36D"
       },
-      "edgeToEdgeEnabled": true,
       "package": "com.mauricio.lifeorganizer"
     },
     "web": {
