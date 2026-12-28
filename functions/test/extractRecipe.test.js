@@ -6,23 +6,27 @@ process.env.OPENAI_API_KEY = 'test-key';
 process.env.OPENAI_MODEL = 'test-model';
 const { extractRecipe } = require('../index.js');
 
-const URL_OK = 'https://www.instagram.com/reel/abc/';
-const page = (caption) => `<html><head>
-  <meta property="og:title" content="Pasta night"><meta property="og:site_name" content="Instagram">
-  <meta property="og:image" content="https://cdn.instagram.com/x.jpg">
-  <meta property="og:description" content="${caption}"></head><body><script>var a = 1;</script>Hi</body></html>`;
-const STRUCTURED = 'Best pasta\nIngredients:\n200g pasta\n1 egg\nInstructions:\nBoil pasta\nAdd egg';
+const REEL = 'https://www.instagram.com/reel/abc/';
+const TIKTOK = 'https://www.tiktok.com/@chef/video/123';
+const CAPTION = 'Best pasta\nIngredients:\n200g pasta\n1 egg\nInstructions:\nBoil pasta\nAdd egg';
 
-const run = (data, auth = { uid: 'u1', token: {} }) => extractRecipe.run({ data, auth });
-let html;
+const run = (url, auth = { uid: 'u1', token: {} }) => extractRecipe.run({ data: { url }, auth });
+const embed = (caption) => `<img class="EmbeddedMediaImage" src="https://cdn.test/x.jpg"><a class="UsernameText">chef</a>
+  <div class="Caption"><a class="CaptionUsername">chef</a>${caption.replace(/\n/g, '<br>')}<div class="CaptionComments">View all 9 comments</div></div>`;
+
+let pages;
 let openai;
 let sent;
-
 beforeEach(() => {
-  html = page(STRUCTURED);
+  pages = {};
   sent = null;
-  openai = () => ({ status: 500, body: { error: { message: 'down' } } });
-  mock.method(axios, 'get', async () => ({ data: html }));
+  openai = () => ({ status: 400, body: { error: { message: 'down' } } });
+  // Unlisted pages fail, like a site that blocks us
+  mock.method(axios, 'get', async (url) => {
+    const page = pages[url];
+    if (page === undefined) throw new Error(`blocked ${url}`);
+    return { data: page.data ?? page, request: { res: { responseUrl: page.finalUrl || url } } };
+  });
   mock.method(globalThis, 'fetch', async (url, init) => {
     assert.match(String(url), /api\.openai\.com\/v1\/responses$/);
     sent = JSON.parse(init.body);
@@ -32,58 +36,97 @@ beforeEach(() => {
 });
 afterEach(() => mock.restoreAll());
 
+const EMPTY = { title: '', description: '', notes: '', tags: [], ingredients: [], steps: [], missing: [] };
 const reply = (recipe) => () => ({
   status: 200,
   body: {
     id: 'r', object: 'response', status: 'completed',
-    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: JSON.stringify(recipe), annotations: [] }] }],
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: JSON.stringify({ ...EMPTY, ...recipe }), annotations: [] }] }],
   },
 });
+const oembedUrl = (url) => `https://www.tiktok.com/oembed?url=${encodeURIComponent(url)}`;
 
-test('returns the recipe produced by OpenAI', async () => {
+test('Instagram: reads the caption from the embed and flags what is missing', async () => {
+  pages['https://www.instagram.com/p/abc/embed/captioned/'] = embed(CAPTION);
   openai = reply({
-    title: 'Egg Pasta 🍝', description: 'Quick', notes: '', tags: ['dinner'],
-    ingredients: [{ name: 'pasta', quantity: '200', unit: 'g' }], steps: ['Boil pasta'],
+    title: 'Egg Pasta 🍝', ingredients: [{ name: 'pasta', quantity: '200', unit: 'g' }],
+    steps: ['Boil pasta'], missing: ['Boiling time'],
   });
-  const { recipe } = await run({ url: URL_OK });
+  const { recipe, reviewNotes } = await run(REEL);
   assert.equal(recipe.title, 'Egg Pasta');
   assert.deepEqual(recipe.ingredients, [{ name: 'pasta', quantity: '200', unit: 'g' }]);
-  assert.deepEqual(recipe.steps, ['Boil pasta']);
-  assert.equal(recipe.thumbnail, 'https://cdn.instagram.com/x.jpg');
+  assert.equal(recipe.sourceName, 'chef on Instagram');
+  assert.equal(recipe.thumbnail, 'https://cdn.test/x.jpg');
+  assert.deepEqual(reviewNotes, ['Not in the post: Boiling time']);
   assert.equal(sent.model, 'test-model');
   assert.equal(sent.text.format.type, 'json_schema');
+  assert.match(sent.input, /200g pasta\n1 egg/);
+  assert.doesNotMatch(sent.input, /View all/);
+});
+
+test('Instagram: falls back to page metadata, without the likes prefix', async () => {
+  pages[REEL] = `<meta property="og:description" content='5 likes, 2 comments - chef on May 1, 2026: "${CAPTION}". '>`;
+  openai = reply({ title: 'Pasta', ingredients: [{ name: 'egg', quantity: '1', unit: '' }], steps: ['Mix'] });
+  await run(REEL);
+  assert.match(sent.input, /Text:\nBest pasta/);
+});
+
+test('TikTok: short links are resolved, then read through oEmbed', async () => {
+  pages['https://vm.tiktok.com/ZM1/'] = { data: '<html></html>', finalUrl: `${TIKTOK}?_t=1` };
+  pages[oembedUrl(TIKTOK)] = { data: { title: CAPTION, author_name: 'Chef', thumbnail_url: 'https://cdn.test/t.jpg' } };
+  openai = reply({ title: 'Pasta', ingredients: [{ name: 'egg', quantity: '1', unit: '' }], steps: ['Mix'] });
+  const { recipe, reviewNotes } = await run('https://vm.tiktok.com/ZM1/');
+  assert.equal(recipe.sourceUrl, TIKTOK);
+  assert.equal(recipe.sourceName, 'Chef on TikTok');
+  assert.deepEqual(reviewNotes, []);
   assert.match(sent.input, /200g pasta/);
 });
 
-test('falls back to the caption parser when OpenAI is down', async () => {
-  const { recipe } = await run({ url: URL_OK });
+test('website: uses structured recipe data without calling the AI', async () => {
+  pages['https://food.test/soup'] = { data: `<script type="application/ld+json">${JSON.stringify({
+    '@graph': [{ '@type': 'WebPage' }, {
+      '@type': ['Recipe'], name: 'Mac &amp; Cheese', totalTime: 'PT1H30M', recipeYield: ['4', '4 servings'],
+      image: [{ url: 'https://food.test/a.jpg' }], recipeIngredient: ['200 g pasta', 'Salt'],
+      recipeInstructions: [{ '@type': 'HowToSection', itemListElement: [{ '@type': 'HowToStep', text: '<p>Boil.</p>' }] }, 'Serve.'],
+    }],
+  })}</script><body>Hi</body>` };
+  const { recipe, reviewNotes } = await run('https://food.test/soup');
+  assert.equal(sent, null);
+  assert.equal(recipe.title, 'Mac & Cheese');
+  assert.equal(recipe.cookTime, '1 hr 30 min');
+  assert.equal(recipe.servings, '4');
+  assert.deepEqual(recipe.ingredients.map((i) => i.name), ['200 g pasta', 'Salt']);
+  assert.deepEqual(recipe.steps, ['Boil.', 'Serve.']);
+  assert.deepEqual(reviewNotes, []);
+});
+
+test('website: sends the page text to the AI when there is no structured data', async () => {
+  pages['https://food.test/b'] = '<nav>Menu</nav><article><h1>Stew</h1><p>1 onion</p><p>Fry it</p></article>';
+  openai = reply({ title: 'Stew', ingredients: [{ name: 'onion', quantity: '1', unit: '' }], steps: ['Fry it'] });
+  await run('https://food.test/b');
+  assert.match(sent.input, /Stew\n1 onion\nFry it/);
+  assert.doesNotMatch(sent.input, /Menu/);
+});
+
+test('uses the plain parser when OpenAI is down, and says so', async () => {
+  pages['https://www.instagram.com/p/abc/embed/captioned/'] = embed(CAPTION);
+  const { recipe, reviewNotes } = await run(REEL);
   assert.deepEqual(recipe.ingredients.map((i) => i.name), ['200g pasta', '1 egg']);
   assert.deepEqual(recipe.steps, ['Boil pasta', 'Add egg']);
+  assert.match(reviewNotes[0], /without AI/);
 });
 
-test('asks for manual entry when there is no recipe', async () => {
-  html = page('Just a nice sunset');
-  openai = reply({ title: '', description: '', notes: '', tags: [], ingredients: [], steps: [] });
-  const result = await run({ url: URL_OK });
+test('asks for manual entry when there is no recipe or the post is blocked', async () => {
+  pages['https://www.instagram.com/p/abc/embed/captioned/'] = embed('Just a nice sunset');
+  openai = reply({});
+  const result = await run(REEL);
   assert.equal(result.manualEntryRequired, true);
   assert.equal(result.rawCaption, 'Just a nice sunset');
+  assert.equal((await run(TIKTOK)).manualEntryRequired, true);
 });
 
-test('requires sign-in', async () => {
-  await assert.rejects(run({ url: URL_OK }, null), { code: 'unauthenticated' });
-});
-
-test('only fetches TikTok and Instagram', async () => {
-  for (const url of [
-    'http://169.254.169.254/computeMetadata/v1/', 'https://example.com/a', 'https://instagram.com.evil.test/',
-    'https://evilinstagram.com/', 'file:///etc/passwd', 'nope',
-  ]) {
-    await assert.rejects(run({ url }), { code: 'invalid-argument' }, url);
-  }
+test('requires sign-in and a public link', async () => {
+  await assert.rejects(run(REEL, null), { code: 'unauthenticated' });
+  await assert.rejects(run('http://169.254.169.254/x'), { code: 'invalid-argument' });
   assert.equal(axios.get.mock.callCount(), 0);
-  await run({ url: 'http://vm.tiktok.com/ZM123/' });
-  const [fetched, options] = axios.get.mock.calls[0].arguments;
-  assert.equal(fetched, 'https://vm.tiktok.com/ZM123/');
-  assert.throws(() => options.beforeRedirect({ href: 'http://169.254.169.254/' }));
-  options.beforeRedirect({ href: 'https://www.tiktok.com/@a/video/1' });
 });

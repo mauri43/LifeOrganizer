@@ -17,6 +17,12 @@ Expo (React Native) app with a Firebase backend: `App.js` and friends are the ap
 - **Database rules:** `firebase deploy --only firestore:rules`
 - **Recipe importer:** `firebase functions:secrets:set OPENAI_API_KEY`, then `cd functions && npm install` and `firebase deploy --only functions`. To change the OpenAI model, set `OPENAI_MODEL` in `functions/.env`.
 
+## How sharing a recipe works
+
+1. The iOS share extension (`targets/share`) posts the link to the `shareRecipe` function, using a key the app stored in the shared Keychain. That key can only add recipes.
+2. The function adds a placeholder recipe to the household, and `processRecipeImport` fills it in from the caption or web page (`functions/lib`).
+3. Anything missing is listed on the recipe under "Needs review". Without a signal, the link waits on the phone until the app is opened.
+
 ## Tests
 
 - `cd functions && npm install && npm test`

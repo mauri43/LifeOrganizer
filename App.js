@@ -33,7 +33,7 @@ import SettingsScreen from './SettingsScreen';
 import { syncWidgetData, prepareWidgetData } from './widgetDataSync';
 import { ThemeProvider, useTheme } from './ThemeContext';
 import { lightColors, darkColors, getThemeColors, getCategoryColor as getThemeCategoryColor, getPriorityColor as getThemePriorityColor } from './theme';
-import { processRecipeQueue } from './recipeQueueProcessor';
+import { syncShareExtension, signOutUser } from './recipeQueueProcessor';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import ReorderableList, { reorderItems } from 'react-native-reorderable-list';
@@ -983,12 +983,14 @@ export default function App() {
     };
   }, [householdId, user]);
 
-  // Process shared recipe URLs from iOS Share Extension
+  // Connect the iOS share extension and send any links it couldn't
   useEffect(() => {
-    if (user && householdId && Platform.OS === 'ios') {
-      // Process any queued recipe URLs when app opens
-      processRecipeQueue(functions, db, householdId);
-    }
+    if (!user || !householdId) return undefined;
+    syncShareExtension(user.uid);
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') syncShareExtension(user.uid);
+    });
+    return () => subscription.remove();
   }, [user, householdId]);
 
   // Deep link handler for Action Button / URL schemes
@@ -1515,7 +1517,7 @@ export default function App() {
         <TouchableOpacity onPress={unlockWithFaceId} style={{ marginTop: 24, padding: 12 }}>
           <Text style={{ fontSize: 17, fontWeight: '600', color: lockColors.accent }}>Unlock</Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => auth.signOut()} style={{ padding: 12 }}>
+        <TouchableOpacity onPress={signOutUser} style={{ padding: 12 }}>
           <Text style={{ fontSize: 15, color: lockColors.textSecondary }}>Sign out</Text>
         </TouchableOpacity>
       </View>
@@ -5171,7 +5173,7 @@ export default function App() {
     const url = newRecipeUrl.trim();
 
     if (!url) {
-      setRecipeExtractionError('Please paste a TikTok or Instagram link.');
+      setRecipeExtractionError('Please paste a recipe link.');
       return;
     }
 
@@ -5216,6 +5218,10 @@ export default function App() {
         ingredients,
         steps,
         tags: [...new Set([...(Array.isArray(recipePayload.tags) ? recipePayload.tags : []), ...newRecipeTags])],
+        notes: recipePayload.notes || '',
+        cookTime: recipePayload.cookTime || '',
+        servings: recipePayload.servings || '',
+        reviewNotes: Array.isArray(data.reviewNotes) ? data.reviewNotes : [],
         createdAt: new Date().toISOString(),
         favorited: false,
       };
@@ -5234,6 +5240,33 @@ export default function App() {
       setAllowManualRecipeEntry(true);
     } finally {
       setIsExtractingRecipe(false);
+    }
+  };
+
+  // The server watches for this and fills the recipe in again
+  const retryRecipeImport = async (recipe) => {
+    try {
+      await updateDoc(doc(db, 'households', householdId, 'recipes', recipe.id), {
+        importStatus: 'pending',
+        importRequestedAt: new Date().toISOString(),
+      });
+      setSelectedRecipe(null);
+    } catch (error) {
+      console.error('Error retrying recipe import:', error);
+      Alert.alert('Error', 'Could not try again. Please try later.');
+    }
+  };
+
+  const markRecipeReviewed = async (recipe) => {
+    try {
+      await updateDoc(doc(db, 'households', householdId, 'recipes', recipe.id), {
+        reviewNotes: [],
+        importStatus: 'done',
+      });
+      setSelectedRecipe({ ...recipe, reviewNotes: [], importStatus: 'done' });
+    } catch (error) {
+      console.error('Error updating recipe:', error);
+      Alert.alert('Error', 'Could not update the recipe. Please try again.');
     }
   };
 
@@ -5438,6 +5471,9 @@ export default function App() {
           steps: stepLines.length > 0 ? normalizedSteps : (existing.steps || []),
           tags: newRecipeTags,
           updatedAt: now,
+          // Editing counts as reviewing
+          reviewNotes: [],
+          importStatus: 'done',
         };
 
         if (url) {
@@ -6848,30 +6884,47 @@ export default function App() {
                     <TouchableOpacity
                       style={dynamicStyles.newRecipeCard}
                       onPress={() => setSelectedRecipe(recipe)}
+                      disabled={recipe.importStatus === 'pending' &&
+                        Date.now() - Date.parse(recipe.importRequestedAt) < 5 * 60 * 1000}
                       activeOpacity={0.8}
                     >
                       {/* Content */}
                       <View style={dynamicStyles.newRecipeCardContent}>
-                        <Text style={dynamicStyles.newRecipeTitle}>{recipe.title}</Text>
-                        {recipe.description && (
+                        <Text style={dynamicStyles.newRecipeTitle}>
+                          {recipe.title || (recipe.importStatus === 'pending' ? 'Saving recipe…' : 'Untitled recipe')}
+                        </Text>
+                        {recipe.importStatus === 'pending' ? (
+                          <Text style={dynamicStyles.newRecipeDescription} numberOfLines={1}>{recipe.sourceUrl}</Text>
+                        ) : recipe.description ? (
                           <Text style={dynamicStyles.newRecipeDescription} numberOfLines={2}>{recipe.description}</Text>
-                        )}
+                        ) : null}
+                        {recipe.importStatus !== 'pending' && recipe.reviewNotes?.length > 0 ? (
+                          <Text style={dynamicStyles.recipeReviewBadge}>Needs review</Text>
+                        ) : null}
 
                         {/* Meta Row */}
-                        <View style={dynamicStyles.newRecipeMetaRow}>
-                          <View style={dynamicStyles.newRecipeMeta}>
-                            <Clock size={14} color={themeColors.textSecondary} />
-                            <Text style={dynamicStyles.newRecipeMetaText}>{recipe.cookTime || '35 min'}</Text>
+                        {recipe.cookTime || recipe.servings || recipe.difficulty ? (
+                          <View style={dynamicStyles.newRecipeMetaRow}>
+                            {recipe.cookTime ? (
+                              <View style={dynamicStyles.newRecipeMeta}>
+                                <Clock size={14} color={themeColors.textSecondary} />
+                                <Text style={dynamicStyles.newRecipeMetaText}>{recipe.cookTime}</Text>
+                              </View>
+                            ) : null}
+                            {recipe.servings ? (
+                              <View style={dynamicStyles.newRecipeMeta}>
+                                <Users size={14} color={themeColors.textSecondary} />
+                                <Text style={dynamicStyles.newRecipeMetaText}>{recipe.servings} servings</Text>
+                              </View>
+                            ) : null}
+                            {recipe.difficulty ? (
+                              <View style={dynamicStyles.newRecipeMeta}>
+                                <Star size={14} color={themeColors.textSecondary} />
+                                <Text style={dynamicStyles.newRecipeMetaText}>{recipe.difficulty}</Text>
+                              </View>
+                            ) : null}
                           </View>
-                          <View style={dynamicStyles.newRecipeMeta}>
-                            <Users size={14} color={themeColors.textSecondary} />
-                            <Text style={dynamicStyles.newRecipeMetaText}>{recipe.servings || '4'} servings</Text>
-                          </View>
-                          <View style={dynamicStyles.newRecipeMeta}>
-                            <Star size={14} color={themeColors.textSecondary} />
-                            <Text style={dynamicStyles.newRecipeMetaText}>{recipe.difficulty || 'Easy'}</Text>
-                          </View>
-                        </View>
+                        ) : null}
 
                         {/* Tags Row */}
                         {Array.isArray(recipe.tags) && recipe.tags.length > 0 && (
@@ -9938,6 +9991,39 @@ export default function App() {
       fontSize: 14,
       lineHeight: 20,
     },
+    recipeReviewBadge: {
+      alignSelf: 'flex-start',
+      fontSize: 12,
+      fontWeight: '600',
+      color: themeColors.text,
+      backgroundColor: colors.warningLight,
+      borderRadius: 8,
+      overflow: 'hidden',
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      marginBottom: 8,
+    },
+    recipeReviewBox: {
+      backgroundColor: colors.warningLight,
+      borderRadius: 12,
+      padding: 14,
+      gap: 4,
+      marginBottom: 16,
+    },
+    recipeReviewTitle: {
+      fontSize: 14,
+      fontWeight: '600',
+      color: themeColors.text,
+    },
+    recipeReviewText: {
+      fontSize: 14,
+      color: themeColors.text,
+    },
+    recipeReviewButton: {
+      minHeight: 44,
+      justifyContent: 'center',
+      alignSelf: 'flex-start',
+    },
     recipeSourceDetail: {
       fontSize: 12,
       color: themeColors.textMuted,
@@ -12234,7 +12320,7 @@ export default function App() {
               </View>
               <View style={dynamicStyles.formModalForm}>
               <Text style={dynamicStyles.modalSubtitle}>
-                Paste a TikTok or Instagram link and we&apos;ll pull the ingredients and steps for you.
+                Paste a link from TikTok, Instagram or a recipe website and we&apos;ll pull the ingredients and steps for you.
               </Text>
               <TextInput
                 style={dynamicStyles.formInput}
@@ -12511,6 +12597,26 @@ export default function App() {
                 {selectedRecipe.sourceName ? (
                   <Text style={dynamicStyles.recipeSourceDetail}>Source: {selectedRecipe.sourceName}</Text>
                 ) : null}
+                {selectedRecipe.importStatus !== 'pending' && selectedRecipe.reviewNotes?.length > 0 ? (
+                  <View style={dynamicStyles.recipeReviewBox}>
+                    <Text style={dynamicStyles.recipeReviewTitle}>Needs review</Text>
+                    {selectedRecipe.reviewNotes.map((note, index) => (
+                      <Text key={`review-${index}`} style={dynamicStyles.recipeReviewText}>{note}</Text>
+                    ))}
+                    <TouchableOpacity
+                      style={dynamicStyles.recipeReviewButton}
+                      onPress={() =>
+                        selectedRecipe.importStatus === 'failed'
+                          ? retryRecipeImport(selectedRecipe)
+                          : markRecipeReviewed(selectedRecipe)
+                      }
+                    >
+                      <Text style={[dynamicStyles.recipeReviewTitle, { textDecorationLine: 'underline' }]}>
+                        {selectedRecipe.importStatus === 'failed' ? 'Try again' : 'Looks good'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
                 {(hasSelectedRecipeVideo || hasSelectedRecipeIngredients) && (
                   <View style={styles.recipeActionButtonRow}>
                     {hasSelectedRecipeVideo && (
@@ -12520,7 +12626,7 @@ export default function App() {
                         activeOpacity={0.85}
                       >
                         <ExternalLink size={18} color="#fff" />
-                        <Text style={styles.recipePrimaryButtonText}>Open Video</Text>
+                        <Text style={styles.recipePrimaryButtonText}>Open Original</Text>
                       </TouchableOpacity>
                     )}
                     {hasSelectedRecipeIngredients && (
@@ -12534,10 +12640,10 @@ export default function App() {
                         activeOpacity={0.85}
                       >
                         {isAddingRecipeToGroceries ? (
-                          <ActivityIndicator color="#fff" />
+                          <ActivityIndicator color="#1f2937" />
                         ) : (
                           <>
-                            <ShoppingCart size={18} color="#fff" />
+                            <ShoppingCart size={18} color="#1f2937" />
                             <Text style={styles.recipeSecondaryButtonText}>Add to Groceries</Text>
                           </>
                         )}

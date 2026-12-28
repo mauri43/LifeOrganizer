@@ -102,3 +102,9 @@ test('creating a household requires being its only member and admin', async () =
   // A colliding code must not overwrite an existing household.
   await assertFails(setDoc(home(as('eve')), { ...base, code: 'HOME01' }));
 });
+
+test('share extension keys are only readable by the server', async () => {
+  await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), 'shareTokens/hash'), { uid: 'bob' }));
+  await assertFails(getDoc(doc(as('bob'), 'shareTokens/hash')));
+  await assertFails(setDoc(doc(as('bob'), 'shareTokens/other'), { uid: 'admin' }));
+});

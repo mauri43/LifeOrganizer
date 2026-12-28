@@ -15,6 +15,7 @@ import { User, Copy, LogOut, Settings, Shield, Users, Trash2, Crown } from 'luci
 import { getDoc, doc, updateDoc, arrayRemove, arrayUnion, onSnapshot, collection, query, where } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { getThemeColors } from './theme';
+import { signOutUser } from './recipeQueueProcessor';
 
 export default function ProfileScreen({ onClose, householdId, onLeaveHousehold, onJoinCreate, onOpenSettings, theme = 'light' }) {
   const colors = getThemeColors(theme);
@@ -332,7 +333,7 @@ useEffect(() => {
           text: 'Logout',
           style: 'destructive',
           onPress: () => {
-            auth.signOut();
+            signOutUser();
             onClose();
           },
         },

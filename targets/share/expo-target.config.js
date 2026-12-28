@@ -2,7 +2,7 @@
 module.exports = (config) => ({
   type: 'share',
   name: 'ShareExtension',
-  displayName: 'Save Recipe',
+  displayName: 'Life Organizer',
   bundleIdentifier: '.ShareExtension',
   deploymentTarget: '16.4',
   icon: '../../assets/icon.png',
