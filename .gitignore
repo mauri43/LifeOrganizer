@@ -48,3 +48,8 @@ ios/Pods/
 ios/.xcode.env.local
 ios/DerivedData/
 ios/*.xcuserstate
+
+# Firebase emulator output
+*-debug.log
+
+!.env.example
