@@ -1,6 +1,7 @@
 const logger = require('firebase-functions/logger');
 const OpenAI = require('openai');
 const { parseCaption, sanitizeString, sanitizeIngredientList, sanitizeStepList } = require('./captionParser');
+const { isTikTok, isInstagram, normalizeUrl } = require('./links');
 const { readSource } = require('./sources');
 
 const OPENAI_TIMEOUT_MS = 35000;
@@ -59,14 +60,29 @@ async function askAi({ apiKey, model, source }) {
   return JSON.parse(response.output_text);
 }
 
+const isComplete = (recipe) => Boolean(recipe?.ingredients.length && recipe.steps.length);
+const isSocial = (url) => isTikTok(url) || isInstagram(url);
+
+// Many captions only say "full recipe at <link>", so look there too.
+async function findLinkedRecipe(source) {
+  if (!isSocial(source.sourceUrl)) return null;
+  const links = (source.text.match(/https?:\/\/[^\s"'<>]+/gi) || [])
+    .map((link) => normalizeUrl(link.replace(/[).,!?]+$/, '')))
+    .filter((link) => link && !isSocial(link));
+  for (const link of [...new Set(links)].slice(0, 2)) {
+    const { recipe } = await readSource(link);
+    if (isComplete(recipe)) return recipe;
+  }
+  return null;
+}
+
 // Turns a link into { recipe, reviewNotes, rawText }. Never guesses: anything that
 // couldn't be found is listed in reviewNotes instead.
 async function importRecipe(url, { apiKey, model }) {
   const source = await readSource(url);
-  const reviewNotes = [];
+  let reviewNotes = [];
   let found = source.recipe;
 
-  const isComplete = (recipe) => recipe?.ingredients.some(Boolean) && recipe.steps.some(Boolean);
   if (!isComplete(found) && source.text) {
     try {
       found = await askAi({ apiKey, model, source });
@@ -76,6 +92,14 @@ async function importRecipe(url, { apiKey, model }) {
       logger.error('OpenAI call failed', err);
       found = parseCaption(source.text) || found;
       reviewNotes.push('Read without AI, so check it against the original');
+    }
+  }
+
+  if (!isComplete(found)) {
+    const linked = await findLinkedRecipe(source);
+    if (linked) {
+      found = linked;
+      reviewNotes = [];
     }
   }
 

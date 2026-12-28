@@ -73,7 +73,7 @@ async function queueImport(uid, url) {
 
 // Used by the "paste a link" form, which shows the result before saving.
 exports.extractRecipe = onCall(
-  { timeoutSeconds: 120, memory: '512MiB', secrets: [OPENAI_SECRET] },
+  { timeoutSeconds: 180, memory: '512MiB', secrets: [OPENAI_SECRET] },
   async (request) => {
     requireUser(request);
     const url = requireUrl(request.data?.url);
@@ -132,7 +132,7 @@ exports.shareRecipe = onRequest(async (request, response) => {
 exports.processRecipeImport = onDocumentWritten(
   {
     document: 'households/{householdId}/recipes/{recipeId}',
-    timeoutSeconds: 120,
+    timeoutSeconds: 180,
     memory: '512MiB',
     secrets: [OPENAI_SECRET],
   },

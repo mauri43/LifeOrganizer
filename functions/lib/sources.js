@@ -33,13 +33,17 @@ const loadPage = (url) =>
     return { $: cheerio.load(data), finalUrl: normalizeUrl(finalUrl) || url };
   });
 
-function tiktokCaptionFromPage($) {
+function tiktokPostFromPage($) {
   try {
     const data = JSON.parse($('#__UNIVERSAL_DATA_FOR_REHYDRATION__').text());
     const item = data.__DEFAULT_SCOPE__['webapp.video-detail'].itemInfo.itemStruct;
-    return longest([item.desc, asArray(item.contents).map((part) => part.desc).join('\n')]);
+    return {
+      caption: longest([item.desc, asArray(item.contents).map((part) => part.desc).join('\n')]),
+      author: item.author?.nickname || item.author?.uniqueId || '',
+      image: item.video?.cover || '',
+    };
   } catch (err) {
-    return '';
+    return null;
   }
 }
 
@@ -49,7 +53,9 @@ async function readTikTok(url) {
   // Short links (vm.tiktok.com) only become a video address after redirecting
   const videoUrl = isFullLink(url) ? url : page?.finalUrl || url;
 
-  const oembed = await attempt('TikTok oEmbed', async () => {
+  const post = page && tiktokPostFromPage(page.$);
+  // oEmbed often leaves the caption out, so it is only the backup
+  const oembed = post?.caption ? null : await attempt('TikTok oEmbed', async () => {
     const { data } = await fetchPage(
       `https://www.tiktok.com/oembed?url=${encodeURIComponent(videoUrl)}`,
       { responseType: 'json' }
@@ -57,11 +63,12 @@ async function readTikTok(url) {
     return data;
   });
 
+  const author = post?.author || oembed?.author_name;
   return {
-    text: longest([oembed?.title, page && tiktokCaptionFromPage(page.$)]),
+    text: post?.caption || oembed?.title || '',
     sourceUrl: videoUrl,
-    sourceName: oembed?.author_name ? `${oembed.author_name} on TikTok` : 'TikTok',
-    thumbnail: oembed?.thumbnail_url || (page ? meta(page.$, 'og:image') : ''),
+    sourceName: author ? `${author} on TikTok` : 'TikTok',
+    thumbnail: post?.image || oembed?.thumbnail_url || (page ? meta(page.$, 'og:image') : ''),
   };
 }
 
@@ -72,34 +79,54 @@ function instagramCaptionFromMeta(value) {
   return /likes?, .*comments?|See Instagram photos/i.test(value) ? '' : value;
 }
 
-async function readInstagram(url) {
-  const shortcodeOf = (link) => link.match(/\/(?:p|reels?|tv)\/([\w-]+)/)?.[1];
-  const page = await loadPage(url);
-  // "Share" links only reveal the post after redirecting
-  const shortcode = shortcodeOf(url) || shortcodeOf(page?.finalUrl || '');
+const shortcodeOf = (link) => link.match(/\/(?:p|reels?|tv)\/([\w-]+)/)?.[1];
 
-  const embed = shortcode && await attempt('Instagram embed', async () => {
+const readInstagramEmbed = (shortcode) =>
+  attempt('Instagram embed', async () => {
     const { data } = await fetchPage(`https://www.instagram.com/p/${shortcode}/embed/captioned/`);
     const $ = cheerio.load(data);
     const caption = $('.Caption').first();
     caption.find('.CaptionUsername, .CaptionComments').remove();
     caption.find('br').replaceWith('\n');
     return {
-      caption: caption.text(),
+      caption: caption.text().trim(),
       author: $('.UsernameText').first().text().trim(),
       image: $('img.EmbeddedMediaImage').first().attr('src') || '',
     };
   });
 
+// Returns null when Instagram answers with its login page instead of the post
+async function readInstagramPage(url) {
+  const page = await loadPage(url);
+  if (!page || !shortcodeOf(page.finalUrl) || /\/accounts\/login/.test(page.finalUrl)) return null;
   return {
-    text: longest([
-      embed?.caption,
-      page && instagramCaptionFromMeta(meta(page.$, 'og:description')),
-      page && instagramCaptionFromMeta(meta(page.$, 'og:title')),
-    ]),
+    shortcode: shortcodeOf(page.finalUrl),
+    caption: longest(['og:description', 'og:title'].map((name) => instagramCaptionFromMeta(meta(page.$, name)))),
+    image: meta(page.$, 'og:image'),
+  };
+}
+
+async function readInstagram(url) {
+  let shortcode = shortcodeOf(url);
+  let embed = shortcode && await readInstagramEmbed(shortcode);
+  let page = null;
+
+  // Embeds of reels usually have no caption, but the post's own page often does.
+  // If Instagram asks for a login instead, leave it: the recipe is flagged for review.
+  if (!embed?.caption) {
+    page = await readInstagramPage(url);
+    // Some links lead to a post with another code, whose embed can have the full caption
+    if (page && page.shortcode !== shortcode) {
+      shortcode = page.shortcode;
+      embed = (await readInstagramEmbed(shortcode)) || embed;
+    }
+  }
+
+  return {
+    text: longest([embed?.caption, page?.caption]),
     sourceUrl: shortcode ? `https://www.instagram.com/p/${shortcode}/` : url,
     sourceName: embed?.author ? `${embed.author} on Instagram` : 'Instagram',
-    thumbnail: embed?.image || (page ? meta(page.$, 'og:image') : ''),
+    thumbnail: embed?.image || page?.image || '',
   };
 }
 
@@ -169,8 +196,8 @@ async function readWebsite(url) {
     source.recipe = {
       title: plainText(jsonLd.name),
       description: plainText(jsonLd.description),
-      ingredients: asArray(jsonLd.recipeIngredient || jsonLd.ingredients).map(plainText),
-      steps: stepsFromJsonLd(jsonLd.recipeInstructions),
+      ingredients: asArray(jsonLd.recipeIngredient || jsonLd.ingredients).map(plainText).filter(Boolean),
+      steps: stepsFromJsonLd(jsonLd.recipeInstructions).filter(Boolean),
       cookTime: formatDuration(jsonLd.totalTime || jsonLd.cookTime),
       servings: plainText(asArray(jsonLd.recipeYield)[0]).match(/\d+(?:\s*[-–]\s*\d+)?/)?.[0] || '',
     };

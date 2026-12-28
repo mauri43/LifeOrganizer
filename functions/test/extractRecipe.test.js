@@ -71,6 +71,39 @@ test('Instagram: falls back to page metadata, without the likes prefix', async (
   assert.match(sent.input, /Text:\nBest pasta/);
 });
 
+test('Instagram: reels without a caption in the embed are read from the post page', async () => {
+  pages['https://www.instagram.com/p/abc/embed/captioned/'] = '<a class="UsernameText">chef</a>';
+  pages[REEL] = {
+    data: `<meta property="og:title" content='Chef on Instagram: "${CAPTION}"'>`,
+    finalUrl: 'https://www.instagram.com/p/xyz/',
+  };
+  openai = reply({ title: 'Pasta', ingredients: [{ name: 'egg', quantity: '1', unit: '' }], steps: ['Mix'] });
+  const { recipe } = await run(REEL);
+  assert.match(sent.input, /Text:\nBest pasta/);
+  assert.equal(recipe.sourceUrl, 'https://www.instagram.com/p/xyz/');
+
+  pages[REEL] = {
+    data: '<meta property="og:title" content="Login • Instagram">',
+    finalUrl: 'https://www.instagram.com/accounts/login/?next=%2Freel%2Fabc%2F',
+  };
+  const blocked = await run(REEL);
+  assert.equal(blocked.manualEntryRequired, true);
+  assert.equal(blocked.rawCaption, '');
+});
+
+test('Instagram: follows a recipe link in the caption', async () => {
+  pages['https://www.instagram.com/p/abc/embed/captioned/'] = embed('Tasty stew! Recipe: https://food.test/stew.');
+  pages['https://food.test/stew'] = `<script type="application/ld+json">${JSON.stringify({
+    '@type': 'Recipe', name: 'Stew', recipeIngredient: ['1 onion'], recipeInstructions: 'Fry it',
+  })}</script>`;
+  openai = reply({ title: 'Tasty stew', missing: ['Everything'] });
+  const { recipe, reviewNotes } = await run(REEL);
+  assert.equal(recipe.title, 'Stew');
+  assert.deepEqual(recipe.steps, ['Fry it']);
+  assert.deepEqual(reviewNotes, []);
+  assert.equal(recipe.sourceUrl, 'https://www.instagram.com/p/abc/');
+});
+
 test('TikTok: short links are resolved, then read through oEmbed', async () => {
   pages['https://vm.tiktok.com/ZM1/'] = { data: '<html></html>', finalUrl: `${TIKTOK}?_t=1` };
   pages[oembedUrl(TIKTOK)] = { data: { title: CAPTION, author_name: 'Chef', thumbnail_url: 'https://cdn.test/t.jpg' } };
@@ -80,6 +113,18 @@ test('TikTok: short links are resolved, then read through oEmbed', async () => {
   assert.equal(recipe.sourceName, 'Chef on TikTok');
   assert.deepEqual(reviewNotes, []);
   assert.match(sent.input, /200g pasta/);
+});
+
+test('TikTok: reads the caption, author and cover from the page', async () => {
+  const item = { desc: CAPTION, author: { nickname: 'Chef' }, video: { cover: 'https://cdn.test/c.jpg' } };
+  pages[TIKTOK] = `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+    __DEFAULT_SCOPE__: { 'webapp.video-detail': { itemInfo: { itemStruct: item } } },
+  })}</script>`;
+  openai = reply({ title: 'Pasta', ingredients: [{ name: 'egg', quantity: '1', unit: '' }], steps: ['Mix'] });
+  const { recipe } = await run(TIKTOK);
+  assert.match(sent.input, /200g pasta/);
+  assert.equal(recipe.sourceName, 'Chef on TikTok');
+  assert.equal(recipe.thumbnail, 'https://cdn.test/c.jpg');
 });
 
 test('website: uses structured recipe data without calling the AI', async () => {

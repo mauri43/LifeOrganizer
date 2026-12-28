@@ -35,7 +35,7 @@ const httpsAgent = new https.Agent({ lookup: publicLookup });
 
 async function fetchPage(url, { responseType = 'text' } = {}) {
   const response = await axios.get(url, {
-    timeout: 12000,
+    timeout: 8000,
     responseType,
     httpsAgent,
     maxContentLength: MAX_PAGE_BYTES,
