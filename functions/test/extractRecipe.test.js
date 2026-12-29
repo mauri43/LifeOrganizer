@@ -36,7 +36,7 @@ beforeEach(() => {
 });
 afterEach(() => mock.restoreAll());
 
-const EMPTY = { title: '', description: '', notes: '', tags: [], ingredients: [], steps: [], missing: [] };
+const EMPTY = { kind: 'recipe', restaurants: [], title: '', description: '', notes: '', tags: [], ingredients: [], steps: [], missing: [] };
 const reply = (recipe) => () => ({
   status: 200,
   body: {
@@ -174,4 +174,54 @@ test('requires sign-in and a public link', async () => {
   await assert.rejects(run(REEL, null), { code: 'unauthenticated' });
   await assert.rejects(run('http://169.254.169.254/x'), { code: 'invalid-argument' });
   assert.equal(axios.get.mock.callCount(), 0);
+});
+
+const place = (fields) => ({ name: '', cuisine: '', priceRange: '', address: '', notes: '', ...fields });
+
+test('restaurant post: returns every place, and says which still need an address', async () => {
+  pages['https://www.instagram.com/p/abc/embed/captioned/'] = embed('Best tacos in Austin: Veracruz, and Suerte');
+  openai = reply({ kind: 'restaurant', restaurants: [
+    place({ name: 'Veracruz 🌮', cuisine: 'Mexican', priceRange: '$', address: 'Austin, TX', notes: 'Get the migas' }),
+    place({ name: 'Suerte', priceRange: 'cheap' }), place({ name: 'suerte' }), place({}),
+  ] });
+  const { restaurants, recipe } = await run(REEL);
+  assert.equal(recipe, undefined);
+  assert.deepEqual(restaurants.map((r) => [r.title, r.priceRange, r.placeLookup]),
+    [['Veracruz', '$', 'pending'], ['Suerte', '', 'needs-address']]);
+  assert.equal(restaurants[0].category, 'restaurants');
+  assert.equal(restaurants[0].sourceUrl, 'https://www.instagram.com/p/abc/');
+  assert.match(sent.input, /Posted by: chef on Instagram/);
+});
+
+test('restaurant post without a name is not guessed', async () => {
+  pages['https://www.instagram.com/p/abc/embed/captioned/'] = embed('Best tacos ever!!');
+  openai = reply({ kind: 'restaurant' });
+  assert.equal((await run(REEL)).manualEntryRequired, true);
+});
+
+test('maps links are read without the AI', async () => {
+  const google = "https://www.google.com/maps/place/Joe's+Pizza/@40.73,-74.0,17z/data=!3d40.7305!4d-74.0021";
+  pages['https://maps.app.goo.gl/x1'] = { data: '', finalUrl: google };
+  const cases = [
+    ['https://maps.app.goo.gl/x1', ["Joe's Pizza", '', 40.7305]],
+    ['https://maps.google.com/?q=Caf%C3%A9+Luna,+5+Main+St,+Austin&ftid=1', ['Café Luna', '5 Main St, Austin', undefined]],
+    ['https://maps.apple.com/place?address=7+Carmine+St&coordinate=40.73,-74.00&name=Joe%27s', ["Joe's", '7 Carmine St', 40.73]],
+  ];
+  for (const [url, expected] of cases) {
+    const { restaurants: [r] } = await run(url);
+    assert.deepEqual([r.title, r.addressHint, r.location?.latitude], expected);
+    assert.equal(r.placeLookup, 'pending');
+  }
+  assert.equal((await run('https://maps.google.com/?q=40.73,-74.00')).manualEntryRequired, true);
+  assert.equal(sent, null);
+});
+
+test('restaurant website: uses its structured data', async () => {
+  pages['https://luna.test/'] = `<script type="application/ld+json">${JSON.stringify({
+    '@type': 'Restaurant', name: 'Luna', servesCuisine: ['Italian'], priceRange: '$$',
+    address: { streetAddress: '5 Main St', addressLocality: 'Austin', addressRegion: 'TX' },
+  })}</script><p>Welcome</p>`;
+  const { restaurants: [r] } = await run('https://luna.test/');
+  assert.deepEqual([r.title, r.cuisine, r.priceRange, r.addressHint], ['Luna', 'Italian', '$$', '5 Main St, Austin, TX']);
+  assert.equal(sent, null);
 });

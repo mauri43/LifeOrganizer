@@ -43,6 +43,7 @@ import { formatLocalDate, parseLocalDate } from './dateUtils';
 import FireworkEffect from './FireworkEffect';
 import LocationReminderToggle from './components/LocationReminderToggle';
 import locationReminderService from './services/LocationReminderService';
+import { findRestaurant } from './services/restaurantLookup';
 import {
   View,
   Text,
@@ -982,6 +983,27 @@ export default function App() {
       unsubscribeIdeaTags();
     };
   }, [householdId, user]);
+
+  // Fill in the address, map pin and rating of restaurants added from a shared link
+  const placeLookupsRef = useRef(new Set());
+  useEffect(() => {
+    if (!householdId || !GOOGLE_PLACES_API_KEY) return;
+    items
+      .filter((item) => item.placeLookup === 'pending' && !placeLookupsRef.current.has(item.id))
+      .forEach(async (item) => {
+        placeLookupsRef.current.add(item.id);
+        try {
+          const place = await findRestaurant(item, GOOGLE_PLACES_API_KEY);
+          await updateDoc(doc(db, 'households', householdId, 'items', item.id), {
+            ...place,
+            placeLookup: place || item.location ? 'done' : 'needs-address',
+          });
+        } catch (error) {
+          // Still pending, so it is tried again the next time the app starts
+          console.warn('Could not look up restaurant:', error);
+        }
+      });
+  }, [items, householdId]);
 
   // Connect the iOS share extension and send any links it couldn't
   useEffect(() => {
@@ -2568,6 +2590,12 @@ export default function App() {
           }
           itemData.cuisine = newItem.cuisine;
           itemData.priceRange = newItem.priceRange;
+          if (newItem.placeId) {
+            itemData.placeId = newItem.placeId;
+            itemData.placeLookup = 'done';
+            // The old rating may belong to a different place
+            itemData.rating = null;
+          }
         }
   
         if (editingItem.category === 'todo') {
@@ -4503,6 +4531,15 @@ export default function App() {
     setAddressSuggestions([]);
   };
 
+  const openRestaurant = (restaurant) => {
+    // Without a place there are no details to show, so let the person pick the address
+    if (restaurantEditMode || (!restaurant.placeId && !restaurant.location)) {
+      openEditForm(restaurant, 'item');
+    } else {
+      fetchRestaurantDetails(restaurant);
+    }
+  };
+
   const fetchRestaurantDetails = async (restaurant) => {
     const GOOGLE_API_KEY = GOOGLE_PLACES_API_KEY;
     setLoadingRestaurantDetails(true);
@@ -4601,6 +4638,7 @@ export default function App() {
         
         setRestaurantDetails({
           restaurantId: restaurant.id,
+          sourceUrl: restaurant.sourceUrl || '',
           visited: restaurant.visited || false,
           favorited: restaurant.favorited || false,
           happyHour: restaurant.happyHour || false,
@@ -5189,6 +5227,27 @@ export default function App() {
       const callable = httpsCallable(functions, 'extractRecipe');
       const response = await callable({ url });
       const data = response?.data || {};
+
+      if (data.restaurants) {
+        const batch = writeBatch(db);
+        data.restaurants.forEach((restaurant, index) => {
+          batch.set(doc(collection(db, 'households', householdId, 'items')), {
+            ...restaurant,
+            createdBy: auth.currentUser.uid,
+            createdAt: new Date().toISOString(),
+            order: items.length + index,
+          });
+        });
+        await batch.commit();
+        closeRecipeForm();
+        setFoodViewMode('restaurants');
+        Alert.alert(
+          'Added to restaurants',
+          data.restaurants.map((restaurant) => restaurant.title).join('\n')
+        );
+        return;
+      }
+
       const recipePayload =
         data.recipe || (!data.manualEntryRequired ? data : null);
 
@@ -6891,7 +6950,7 @@ export default function App() {
                       {/* Content */}
                       <View style={dynamicStyles.newRecipeCardContent}>
                         <Text style={dynamicStyles.newRecipeTitle}>
-                          {recipe.title || (recipe.importStatus === 'pending' ? 'Saving recipe…' : 'Untitled recipe')}
+                          {recipe.title || (recipe.importStatus === 'pending' ? 'Saving shared link…' : 'Untitled recipe')}
                         </Text>
                         {recipe.importStatus === 'pending' ? (
                           <Text style={dynamicStyles.newRecipeDescription} numberOfLines={1}>{recipe.sourceUrl}</Text>
@@ -7024,13 +7083,7 @@ export default function App() {
 
       const ListContent = (
                 <TouchableOpacity
-          onPress={() => {
-            if (restaurantEditMode) {
-              openEditForm(item, 'item');
-            } else {
-              fetchRestaurantDetails(item);
-            }
-          }}
+          onPress={() => openRestaurant(item)}
                   onLongPress={drag}
                   disabled={isActive}
                   style={{ opacity: isActive ? 0.5 : 1 }}
@@ -7105,13 +7158,7 @@ export default function App() {
         const cityState = item.location ? getCityStateFromAddress(item.location.address) : null;
         return (
         <TouchableOpacity
-          onPress={() => {
-            if (restaurantEditMode) {
-              openEditForm(item, 'item');
-            } else {
-              fetchRestaurantDetails(item);
-            }
-          }}
+          onPress={() => openRestaurant(item)}
           onLongPress={drag}
           disabled={isActive}
           activeOpacity={0.9}
@@ -7179,13 +7226,7 @@ export default function App() {
           <TouchableOpacity
             key={item.id}
             style={dynamicStyles.restaurantCard}
-            onPress={() => {
-              if (restaurantEditMode) {
-                openEditForm(item, 'item');
-              } else {
-                fetchRestaurantDetails(item);
-              }
-            }}
+            onPress={() => openRestaurant(item)}
             activeOpacity={0.85}
           >
             <View style={dynamicStyles.restaurantInfo}>
@@ -7193,14 +7234,15 @@ export default function App() {
               <Text style={dynamicStyles.restaurantCuisine}>
                 {item.cuisine || 'Restaurant'}{item.notes ? ' · ' + item.notes.substring(0, 40) + (item.notes.length > 40 ? '...' : '') : ''}
               </Text>
-              <View style={dynamicStyles.restaurantRating}>
-                <Star size={14} color="#F59E0B" fill="#F59E0B" />
-                <Star size={14} color="#F59E0B" fill="#F59E0B" />
-                <Star size={14} color="#F59E0B" fill="#F59E0B" />
-                <Star size={14} color="#F59E0B" fill="#F59E0B" />
-                <Star size={14} color={theme === 'dark' ? '#374151' : '#e5e7eb'} fill={theme === 'dark' ? '#374151' : '#e5e7eb'} />
-                <Text style={dynamicStyles.restaurantRatingText}>4.0</Text>
-              </View>
+              {item.placeLookup === 'needs-address' ? (
+                <Text style={dynamicStyles.recipeReviewBadge}>Tap to add address</Text>
+              ) : null}
+              {item.rating ? (
+                <View style={dynamicStyles.restaurantRating}>
+                  <Star size={14} color="#F59E0B" fill="#F59E0B" />
+                  <Text style={dynamicStyles.restaurantRatingText}>{item.rating.toFixed(1)}</Text>
+                </View>
+              ) : null}
               <View style={dynamicStyles.restaurantDetails}>
                 {distance && (
                   <View style={dynamicStyles.restaurantDetail}>
@@ -7213,10 +7255,6 @@ export default function App() {
                     <Text style={dynamicStyles.restaurantDetailText}>{item.priceRange}</Text>
                   </View>
                 )}
-                <View style={dynamicStyles.restaurantDetail}>
-                  <Clock size={12} color={themeColors.textSecondary} />
-                  <Text style={dynamicStyles.restaurantDetailText}>25 min</Text>
-                </View>
               </View>
             </View>
           </TouchableOpacity>
@@ -12320,7 +12358,7 @@ export default function App() {
               </View>
               <View style={dynamicStyles.formModalForm}>
               <Text style={dynamicStyles.modalSubtitle}>
-                Paste a link from TikTok, Instagram or a recipe website and we&apos;ll pull the ingredients and steps for you.
+                Paste a link from TikTok, Instagram or a recipe website and we&apos;ll pull the ingredients and steps for you. Links to restaurants are added to your restaurants.
               </Text>
               <TextInput
                 style={dynamicStyles.formInput}
@@ -13751,6 +13789,17 @@ export default function App() {
                     ))}
                   </View>
                 )}
+
+                {restaurantDetails.sourceUrl ? (
+                  <View style={styles.restaurantDetailsSection}>
+                    <TouchableOpacity
+                      onPress={() => Linking.openURL(restaurantDetails.sourceUrl)}
+                      style={styles.websiteButton}
+                    >
+                      <Text style={styles.websiteButtonText}>Open Original Post</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
 
                 {restaurantDetails.website && (
                   <View style={styles.restaurantDetailsSection}>

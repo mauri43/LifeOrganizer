@@ -7,7 +7,7 @@ const { onDocumentWritten } = require('firebase-functions/v2/firestore');
 const { setGlobalOptions } = require('firebase-functions/v2');
 const { defineSecret, defineString } = require('firebase-functions/params');
 const { normalizeUrl, recipeIdFor, sha256 } = require('./lib/links');
-const { importRecipe } = require('./lib/recipe');
+const { importLink } = require('./lib/importLink');
 
 initializeApp();
 setGlobalOptions({ region: 'us-central1', maxInstances: 10 });
@@ -31,7 +31,8 @@ function requireUrl(value) {
   return url;
 }
 
-// Adds a placeholder recipe to the user's household; processRecipeImport fills it in.
+// Adds a placeholder to the household's recipes, since it isn't known yet whether the link is a
+// recipe or a restaurant. processRecipeImport then fills it in or turns it into restaurants.
 async function queueImport(uid, url) {
   const db = getFirestore();
   const householdId = (await db.doc(`users/${uid}`).get()).get('householdId');
@@ -40,7 +41,11 @@ async function queueImport(uid, url) {
     throw new HttpsError('failed-precondition', 'Join a household first.');
   }
 
-  const ref = household.ref.collection('recipes').doc(recipeIdFor(url));
+  const importId = recipeIdFor(url);
+  const restaurants = await household.ref.collection('items').where('importId', '==', importId).limit(1).get();
+  if (!restaurants.empty) return 'duplicate';
+
+  const ref = household.ref.collection('recipes').doc(importId);
   return db.runTransaction(async (transaction) => {
     const existing = await transaction.get(ref);
     const now = new Date().toISOString();
@@ -71,13 +76,26 @@ async function queueImport(uid, url) {
   });
 }
 
+// The household item for a shared restaurant. The app looks up the exact place (placeLookup:
+// 'pending'), unless the post didn't say where it is, which the person has to fill in.
+const restaurantItem = ({ name, address, latitude, longitude, ...details }) => ({
+  ...details,
+  title: name,
+  category: 'restaurants',
+  completed: false,
+  addressHint: address,
+  placeLookup: address || latitude !== undefined ? 'pending' : 'needs-address',
+  ...(latitude === undefined ? {} : { location: { address, latitude, longitude } }),
+});
+
 // Used by the "paste a link" form, which shows the result before saving.
 exports.extractRecipe = onCall(
   { timeoutSeconds: 180, memory: '512MiB', secrets: [OPENAI_SECRET] },
   async (request) => {
     requireUser(request);
     const url = requireUrl(request.data?.url);
-    const { recipe, reviewNotes, hasRecipe, rawText } = await importRecipe(url, aiOptions());
+    const { restaurants, recipe, reviewNotes, hasRecipe, rawText } = await importLink(url, aiOptions());
+    if (restaurants) return { restaurants: restaurants.map(restaurantItem) };
     if (hasRecipe) return { recipe, reviewNotes };
     return {
       manualEntryRequired: true,
@@ -143,9 +161,12 @@ exports.processRecipeImport = onDocumentWritten(
     if (before?.importStatus === 'pending' && before.importRequestedAt === after.importRequestedAt) return;
 
     let update;
+    let restaurants = [];
     try {
       const url = requireUrl(after.sourceUrl);
-      const { recipe, reviewNotes, hasRecipe } = await importRecipe(url, aiOptions());
+      const result = await importLink(url, aiOptions());
+      const { recipe, reviewNotes, hasRecipe } = result;
+      restaurants = result.restaurants || [];
       update = { ...recipe, reviewNotes, importStatus: hasRecipe ? 'done' : 'failed' };
     } catch (err) {
       logger.error('Recipe import failed', err);
@@ -157,12 +178,32 @@ exports.processRecipeImport = onDocumentWritten(
     }
 
     const ref = event.data.after.ref;
+    const items = ref.parent.parent.collection('items');
     await ref.firestore.runTransaction(async (transaction) => {
       const current = await transaction.get(ref);
       // Deleted, edited or restarted in the meantime
       if (current.get('importStatus') !== 'pending' ||
           current.get('importRequestedAt') !== after.importRequestedAt) return;
-      transaction.update(ref, update);
+      if (!restaurants.length) {
+        transaction.update(ref, update);
+        return;
+      }
+
+      const saved = (await transaction.get(items.where('category', '==', 'restaurants'))).docs;
+      // The same place from another post is already on the list
+      const isSaved = ({ title, addressHint }) => saved.some((item) =>
+        item.get('title')?.toLowerCase() === title.toLowerCase() &&
+        (item.get('addressHint') || '').toLowerCase() === addressHint.toLowerCase());
+      restaurants.map(restaurantItem).filter((item) => !isSaved(item)).forEach((item, index) => {
+        transaction.create(items.doc(), {
+          ...item,
+          importId: ref.id,
+          createdBy: after.createdBy || '',
+          createdAt: new Date().toISOString(),
+          order: saved.length + index,
+        });
+      });
+      transaction.delete(ref);
     });
   }
 );

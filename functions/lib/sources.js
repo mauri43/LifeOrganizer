@@ -1,7 +1,7 @@
 const cheerio = require('cheerio');
 const logger = require('firebase-functions/logger');
 const { fetchPage } = require('./fetchPage');
-const { isTikTok, isInstagram, normalizeUrl } = require('./links');
+const { isTikTok, isInstagram, isGoogleMaps, isAppleMaps, normalizeUrl } = require('./links');
 
 const WEBSITE_TEXT_LIMIT = 20000;
 
@@ -130,11 +130,16 @@ async function readInstagram(url) {
   };
 }
 
-function findJsonLdRecipe($) {
-  const isRecipe = (node) => asArray(node['@type']).includes('Recipe');
+const RESTAURANT_TYPES = [
+  'Restaurant', 'FoodEstablishment', 'FastFoodRestaurant', 'CafeOrCoffeeShop', 'BarOrPub', 'Bakery',
+  'IceCreamShop', 'Brewery', 'Winery', 'Distillery',
+];
+
+function findJsonLd($, types) {
+  const matches = (node) => asArray(node['@type']).some((type) => types.includes(type));
   const search = (node) => {
     if (!node || typeof node !== 'object') return null;
-    if (!Array.isArray(node) && isRecipe(node)) return node;
+    if (!Array.isArray(node) && matches(node)) return node;
     const children = Array.isArray(node) ? node : [node['@graph'], node.mainEntity];
     for (const child of children) {
       const found = search(child);
@@ -174,6 +179,51 @@ function formatDuration(value) {
   return [hours && `${hours} hr`, minutes % 60 && `${minutes % 60} min`].filter(Boolean).join(' ');
 }
 
+function coordinates(latitude, longitude) {
+  const [lat, lng] = [latitude, longitude].map((value) => parseFloat(value));
+  return Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? { latitude: lat, longitude: lng } : {};
+}
+
+// "Joe's Pizza, 7 Carmine St, New York" -> name and address
+function splitPlace(value) {
+  const [name, ...address] = (value || '').split(',').map((part) => part.trim()).filter(Boolean);
+  return { name: name || '', address: address.join(', ') };
+}
+
+// A maps link holds the place in its address, so there is nothing to guess
+function placeFromMapsUrl(url) {
+  const { pathname, searchParams } = new URL(url);
+  if (isAppleMaps(url)) {
+    const place = splitPlace(searchParams.get('name') || searchParams.get('q'));
+    const [lat, lng] = (searchParams.get('coordinate') || searchParams.get('ll') || '').split(',');
+    return { ...place, address: searchParams.get('address') || place.address, ...coordinates(lat, lng) };
+  }
+  const slug = pathname.match(/\/maps\/place\/([^/@]+)/)?.[1];
+  const place = splitPlace(slug ? decodeURIComponent(slug.replace(/\+/g, ' ')) : searchParams.get('q'));
+  const pin = url.match(/!3d(-?[\d.]+)!4d(-?[\d.]+)/);
+  return { ...place, ...coordinates(pin?.[1], pin?.[2]) };
+}
+
+async function readMapsLink(url) {
+  let sourceUrl = url;
+  let place = placeFromMapsUrl(url);
+  if (!place.name) {
+    // Short links only show the place after redirecting
+    sourceUrl = (await loadPage(url))?.finalUrl || url;
+    place = isGoogleMaps(sourceUrl) || isAppleMaps(sourceUrl) ? placeFromMapsUrl(sourceUrl) : {};
+  }
+  return {
+    text: '',
+    sourceUrl,
+    sourceName: isAppleMaps(url) ? 'Apple Maps' : 'Google Maps',
+    thumbnail: '',
+    // A dropped pin has coordinates for a name
+    restaurants: /[a-z]/i.test(place.name || '') && !/^\d+°/.test(place.name)
+      ? [{ cuisine: '', priceRange: '', notes: '', ...place }]
+      : [],
+  };
+}
+
 const imageUrl = (value) => {
   const first = asArray(value)[0];
   return typeof first === 'string' ? first : first?.url || '';
@@ -184,7 +234,7 @@ async function readWebsite(url) {
   if (!page) return { text: '', sourceUrl: url, sourceName: new URL(url).hostname, thumbnail: '' };
 
   const { $, finalUrl } = page;
-  const jsonLd = findJsonLdRecipe($);
+  const jsonLd = findJsonLd($, ['Recipe']);
   const source = {
     sourceUrl: finalUrl,
     sourceName: meta($, 'og:site_name') || new URL(finalUrl).hostname.replace(/^www\./, ''),
@@ -203,6 +253,21 @@ async function readWebsite(url) {
     };
   }
 
+  const place = !jsonLd && findJsonLd($, RESTAURANT_TYPES);
+  if (place?.name) {
+    const { address, geo } = place;
+    source.restaurants = [{
+      name: plainText(place.name),
+      cuisine: plainText(asArray(place.servesCuisine)[0]),
+      priceRange: plainText(place.priceRange),
+      address: typeof address === 'string' ? plainText(address) : plainText(
+        [address?.streetAddress, address?.addressLocality, address?.addressRegion].filter(Boolean).join(', ')
+      ),
+      notes: '',
+      ...coordinates(geo?.latitude, geo?.longitude),
+    }];
+  }
+
   $('script, style, noscript, nav, header, footer, aside, form').remove();
   $('br').replaceWith('\n');
   $('p, li, h1, h2, h3, h4, div').append('\n');
@@ -212,7 +277,11 @@ async function readWebsite(url) {
   return source;
 }
 
-const readSource = (url) =>
-  isTikTok(url) ? readTikTok(url) : isInstagram(url) ? readInstagram(url) : readWebsite(url);
+function readSource(url) {
+  if (isTikTok(url)) return readTikTok(url);
+  if (isInstagram(url)) return readInstagram(url);
+  if (isGoogleMaps(url) || isAppleMaps(url)) return readMapsLink(url);
+  return readWebsite(url);
+}
 
 module.exports = { readSource };

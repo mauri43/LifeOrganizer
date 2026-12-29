@@ -17,11 +17,12 @@ Expo (React Native) app with a Firebase backend: `App.js` and friends are the ap
 - **Database rules:** `firebase deploy --only firestore:rules`
 - **Recipe importer:** `firebase functions:secrets:set OPENAI_API_KEY`, then `cd functions && npm install` and `firebase deploy --only functions`. To change the OpenAI model, set `OPENAI_MODEL` in `functions/.env`.
 
-## How sharing a recipe works
+## How sharing works
 
-1. The iOS share extension (`targets/share`) posts the link to the `shareRecipe` function, using a key the app stored in the shared Keychain. That key can only add recipes.
-2. The function adds a placeholder recipe to the household, and `processRecipeImport` fills it in from the caption or web page (`functions/lib`).
-3. Anything missing is listed on the recipe under "Needs review". Without a signal, the link waits on the phone until the app is opened.
+1. The iOS share extension (`targets/share`) posts the link to the `shareRecipe` function, using a key the app stored in the shared Keychain. That key can only add recipes and restaurants.
+2. The function adds a placeholder to the household, and `processRecipeImport` reads the caption, web page or maps link (`functions/lib`) and decides whether it is a recipe or restaurants.
+3. A recipe is filled in, with anything missing listed under "Needs review". Restaurants move to the restaurant list, and the app looks up the address, map pin and rating on Google Places.
+4. Without a signal, the link waits on the phone until the app is opened.
 
 ## Tests
 

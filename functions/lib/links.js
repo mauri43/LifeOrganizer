@@ -8,6 +8,14 @@ const isInstagram = (url) => {
   return isHost(hostname, 'instagram.com') || isHost(hostname, 'instagr.am');
 };
 
+const isGoogleMaps = (url) => {
+  const { hostname, pathname } = new URL(url);
+  return hostname === 'maps.app.goo.gl' || (hostname === 'goo.gl' && pathname.startsWith('/maps')) ||
+    /^maps\.google\.[a-z.]{2,6}$/.test(hostname) ||
+    (/^(www\.)?google\.[a-z.]{2,6}$/.test(hostname) && pathname.startsWith('/maps'));
+};
+const isAppleMaps = (url) => ['maps.apple.com', 'maps.apple'].includes(new URL(url).hostname);
+
 // Returns a clean https link, or null if it isn't a public web address.
 // Tracking parameters are dropped so the same post always gives the same link.
 function normalizeUrl(value) {
@@ -40,4 +48,4 @@ function normalizeUrl(value) {
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const recipeIdFor = (url) => sha256(url).slice(0, 24);
 
-module.exports = { isTikTok, isInstagram, normalizeUrl, recipeIdFor, sha256 };
+module.exports = { isTikTok, isInstagram, isGoogleMaps, isAppleMaps, normalizeUrl, recipeIdFor, sha256 };

@@ -117,7 +117,7 @@ class ShareViewController: UIViewController {
 
     private func process(_ url: URL?) {
         guard let url = url, ShareViewController.isWebLink(url) else {
-            finish("Can't save this", "Share a link to a recipe")
+            finish("Can't save this", "Share a link to a recipe or restaurant")
             return
         }
 
@@ -150,9 +150,9 @@ class ShareViewController: UIViewController {
                 self.removeFromQueue(link)
                 let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
                 if body?["status"] as? String == "duplicate" {
-                    self.finish("Already saved", "This recipe is in Life Organizer")
+                    self.finish("Already saved", "This is in Life Organizer")
                 } else {
-                    self.finish("Saved!", "It will be in your recipes shortly")
+                    self.finish("Saved!", "It will be in your Food tab shortly")
                 }
             case 400:
                 self.removeFromQueue(link)
